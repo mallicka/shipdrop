@@ -1,7 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { zipSync, strToU8 } from 'fflate';
 import app from '../src/app';
-import { computePublicUrl } from '../src/lib/s3';
+import {
+  computePublicUrl,
+  ensureIndexHtmlUrl,
+  normalizeStorageConfig,
+  stripTrailingBucketSegment,
+} from '../src/lib/s3';
 import type { StorageConfig } from '../src/lib/types';
 import { startMockS3, type MockS3Server } from './mock-s3';
 
@@ -71,7 +76,7 @@ describe('public URL calculation', () => {
         { ...baseConfig, publicBaseUrl: 'https://cdn.example.com///' },
         'my-site'
       )
-    ).toBe('https://cdn.example.com/sites/my-site/');
+    ).toBe('https://cdn.example.com/sites/my-site/index.html');
   });
 
   test('uses endpoint path-style URL when no publicBaseUrl', () => {
@@ -80,7 +85,7 @@ describe('public URL calculation', () => {
         { ...baseConfig, publicBaseUrl: undefined, endpoint: 'http://localhost:9000/' },
         'my-site'
       )
-    ).toBe('http://localhost:9000/shipdrop/sites/my-site/');
+    ).toBe('http://localhost:9000/shipdrop/sites/my-site/index.html');
   });
 
   test('uses virtual-host AWS URL when no endpoint or publicBaseUrl', () => {
@@ -94,7 +99,7 @@ describe('public URL calculation', () => {
         },
         'my-site'
       )
-    ).toBe('https://my-bucket.s3.eu-west-1.amazonaws.com/sites/my-site/');
+    ).toBe('https://my-bucket.s3.eu-west-1.amazonaws.com/sites/my-site/index.html');
   });
 
   test('falls back to AWS URL when endpoint set but forcePathStyle is false', () => {
@@ -110,7 +115,77 @@ describe('public URL calculation', () => {
         },
         'my-site'
       )
-    ).toBe('https://my-bucket.s3.us-east-1.amazonaws.com/sites/my-site/');
+    ).toBe('https://my-bucket.s3.us-east-1.amazonaws.com/sites/my-site/index.html');
+  });
+});
+
+describe('R2 endpoint and public URL normalization', () => {
+  const r2: StorageConfig = {
+    endpoint: 'https://2e5e9318952e9fe24fa050f092ff7c84.r2.cloudflarestorage.com/amallick-sampatti-shipdrop',
+    region: 'auto',
+    bucket: 'amallick-sampatti-shipdrop',
+    accessKeyId: 'a',
+    secretAccessKey: 'b',
+    forcePathStyle: true,
+  };
+
+  test('strips a trailing /<bucket> copied from the R2 dashboard endpoint', () => {
+    expect(stripTrailingBucketSegment(r2.endpoint!, r2.bucket)).toBe(
+      'https://2e5e9318952e9fe24fa050f092ff7c84.r2.cloudflarestorage.com'
+    );
+    expect(
+      stripTrailingBucketSegment(r2.endpoint! + '/', r2.bucket)
+    ).toBe('https://2e5e9318952e9fe24fa050f092ff7c84.r2.cloudflarestorage.com');
+  });
+
+  test('leaves endpoints without a trailing bucket segment unchanged', () => {
+    expect(stripTrailingBucketSegment('http://localhost:9000', 'shipdrop')).toBe('http://localhost:9000');
+    expect(stripTrailingBucketSegment('http://localhost:9000/other', 'shipdrop')).toBe('http://localhost:9000/other');
+    expect(stripTrailingBucketSegment('http://localhost:9000/shipdrop-extra', 'shipdrop')).toBe(
+      'http://localhost:9000/shipdrop-extra'
+    );
+  });
+
+  test('strips /<bucket> from r2.dev public base URLs but keeps MinIO path-style bucket paths', () => {
+    const n = normalizeStorageConfig({
+      ...r2,
+      publicBaseUrl: 'https://pub-72e439d0aedd4aa996c7cd1aa029947c.r2.dev/amallick-sampatti-shipdrop/',
+    });
+    expect(n.endpoint).toBe('https://2e5e9318952e9fe24fa050f092ff7c84.r2.cloudflarestorage.com');
+    expect(n.publicBaseUrl).toBe('https://pub-72e439d0aedd4aa996c7cd1aa029947c.r2.dev');
+    const minio = normalizeStorageConfig({ ...baseConfig, publicBaseUrl: 'http://localhost:9000/shipdrop' });
+    expect(minio.publicBaseUrl).toBe('http://localhost:9000/shipdrop');
+  });
+
+  test('R2 public URL uses the stripped base and ends with index.html', () => {
+    expect(
+      computePublicUrl(
+        { ...r2, publicBaseUrl: 'https://pub-72e439d0aedd4aa996c7cd1aa029947c.r2.dev/amallick-sampatti-shipdrop' },
+        'vivid-harbor-4797'
+      )
+    ).toBe('https://pub-72e439d0aedd4aa996c7cd1aa029947c.r2.dev/sites/vivid-harbor-4797/index.html');
+    expect(computePublicUrl({ ...r2, publicBaseUrl: undefined }, 'vivid-harbor-4797')).toBe(
+      'https://2e5e9318952e9fe24fa050f092ff7c84.r2.cloudflarestorage.com/amallick-sampatti-shipdrop/sites/vivid-harbor-4797/index.html'
+    );
+  });
+
+  test('ensureIndexHtmlUrl upgrades legacy directory URLs and keeps existing index.html', () => {
+    expect(ensureIndexHtmlUrl('https://pub-x.r2.dev/sites/a/')).toBe('https://pub-x.r2.dev/sites/a/index.html');
+    expect(ensureIndexHtmlUrl('https://pub-x.r2.dev/sites/a')).toBe('https://pub-x.r2.dev/sites/a/index.html');
+    expect(ensureIndexHtmlUrl('https://pub-x.r2.dev/sites/a/index.html')).toBe('https://pub-x.r2.dev/sites/a/index.html');
+  });
+
+  test('deploying with an R2 endpoint that includes /<bucket> writes keys without a duplicated bucket prefix', async () => {
+    const form = new FormData();
+    form.append('config', JSON.stringify({ ...baseConfig, endpoint: baseConfig.endpoint + '/shipdrop' }));
+    form.append('slug', 'r2-strip');
+    form.append('files', new Blob(['<html><head></head><body>r2</body></html>']), 'index.html');
+    const res = await app.request('/api/deploy', { method: 'POST', body: form });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as { publicUrl: string };
+    expect(data.publicUrl).toBe('http://localhost:9000/shipdrop/sites/r2-strip/index.html');
+    expect(mock.getObject('sites/r2-strip/index.html')).toBeTruthy();
+    expect(mock.listKeys().some((k) => k.startsWith('shipdrop/'))).toBe(false);
   });
 });
 
@@ -208,7 +283,7 @@ describe('POST /api/deploy', () => {
     };
     expect(data.ok).toBe(true);
     expect(data.slug).toBe('demo');
-    expect(data.publicUrl).toBe('http://localhost:9000/shipdrop/sites/demo/');
+    expect(data.publicUrl).toBe('http://localhost:9000/shipdrop/sites/demo/index.html');
     expect(data.fileCount).toBe(2);
     expect(data.totalBytes).toBeGreaterThan(0);
     expect(data.envKeys.sort()).toEqual(['API_URL', 'EVIL']);
@@ -314,7 +389,7 @@ describe('POST /api/deploy', () => {
     const data = (await res.json()) as { slug: string; publicUrl: string };
     expect(data.slug).toMatch(/^[a-z]+-[a-z]+-\d{4}$/);
     expect(data.publicUrl).toBe(
-      `http://localhost:9000/shipdrop/sites/${data.slug}/`
+      `http://localhost:9000/shipdrop/sites/${data.slug}/index.html`
     );
   });
 
@@ -424,7 +499,7 @@ describe('POST /api/sites and delete', () => {
     expect(manual.envKeys).toEqual([]);
     expect(manual.fileCount).toBe(1);
     expect(manual.publicUrl).toBe(
-      'http://localhost:9000/shipdrop/sites/manual-site/'
+      'http://localhost:9000/shipdrop/sites/manual-site/index.html'
     );
 
     const broken = data.sites.find((s) => s.slug === 'broken-manifest')!;

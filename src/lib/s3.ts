@@ -51,23 +51,81 @@ export function validateStorageConfig(config: unknown): string | null {
   return null;
 }
 
+/**
+ * Remove a trailing `/<bucket>` (with optional trailing slash) from a URL.
+ * Cloudflare's R2 dashboard copies the S3 endpoint with the bucket name appended,
+ * which would otherwise make the SDK address `/<bucket>/<bucket>/...`.
+ */
+export function stripTrailingBucketSegment(url: string, bucket: string): string {
+  const trimmed = url.trim();
+  const b = bucket.trim();
+  if (!trimmed || !b) return trimmed;
+  const withoutSlashes = trimmed.replace(/\/+$/, '');
+  const suffix = `/${b}`;
+  if (withoutSlashes.endsWith(suffix)) {
+    const stripped = withoutSlashes.slice(0, -suffix.length);
+    // Only strip when a bare origin like "https://host" remains.
+    if (/^https?:\/\/[^/]+$/i.test(stripped)) return stripped;
+  }
+  return trimmed;
+}
+
+function isR2DevUrl(url: string): boolean {
+  try {
+    return /\.r2\.dev$/i.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Normalize a storage config: strip a trailing `/<bucket>` from the endpoint,
+ * and from an r2.dev public base URL (other public base URLs such as MinIO
+ * path-style `http://host:9000/<bucket>` legitimately include the bucket).
+ */
+export function normalizeStorageConfig(config: StorageConfig): StorageConfig {
+  const bucket = String(config.bucket ?? '');
+  const next: StorageConfig = { ...config };
+  if (typeof config.endpoint === 'string' && config.endpoint.trim()) {
+    next.endpoint = stripTrailingBucketSegment(config.endpoint, bucket);
+  }
+  if (typeof config.publicBaseUrl === 'string' && config.publicBaseUrl.trim()) {
+    const pub = config.publicBaseUrl.trim();
+    next.publicBaseUrl = isR2DevUrl(pub) ? stripTrailingBucketSegment(pub, bucket) : pub;
+  }
+  return next;
+}
+
+/**
+ * Ensure a site URL points at the site's index.html. Raw object stores
+ * (Cloudflare R2 r2.dev, MinIO, plain S3 endpoints) do not resolve a trailing
+ * slash to index.html.
+ */
+export function ensureIndexHtmlUrl(url: string): string {
+  const u = url.trim();
+  if (!u) return u;
+  if (/\/index\.html(?:[?#].*)?$/i.test(u)) return u;
+  return `${u.replace(/\/+$/, '')}/index.html`;
+}
+
 export function computePublicUrl(config: StorageConfig, slug: string): string {
-  const publicBaseUrl = (config.publicBaseUrl ?? '').trim();
+  const c = normalizeStorageConfig(config);
+  const publicBaseUrl = (c.publicBaseUrl ?? '').trim();
   if (publicBaseUrl) {
-    return `${publicBaseUrl.replace(/\/+$/, '')}/sites/${slug}/`;
+    return `${publicBaseUrl.replace(/\/+$/, '')}/sites/${slug}/index.html`;
   }
-  const endpoint = (config.endpoint ?? '').trim();
-  if (endpoint && config.forcePathStyle !== false) {
-    return `${endpoint.replace(/\/+$/, '')}/${config.bucket}/sites/${slug}/`;
+  const endpoint = (c.endpoint ?? '').trim();
+  if (endpoint && c.forcePathStyle !== false) {
+    return `${endpoint.replace(/\/+$/, '')}/${c.bucket}/sites/${slug}/index.html`;
   }
-  return `https://${config.bucket}.s3.${config.region}.amazonaws.com/sites/${slug}/`;
+  return `https://${c.bucket}.s3.${c.region}.amazonaws.com/sites/${slug}/index.html`;
 }
 
 /**
  * Create a stateless S3 client for a single request.
  */
 export function createS3Client(config: StorageConfig): S3Client {
-  const endpoint = (config.endpoint ?? '').trim();
+  const endpoint = (normalizeStorageConfig(config).endpoint ?? '').trim();
   return new S3Client({
     region: config.region || 'us-east-1',
     endpoint: endpoint || undefined,
@@ -313,7 +371,7 @@ export async function listSites(config: StorageConfig): Promise<SiteMetadata[]> 
                   : info.bytes,
               publicUrl:
                 typeof parsed.publicUrl === 'string' && parsed.publicUrl
-                  ? parsed.publicUrl
+                  ? ensureIndexHtmlUrl(parsed.publicUrl)
                   : computePublicUrl(config, slug),
             };
           } catch {
