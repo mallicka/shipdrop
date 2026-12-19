@@ -13,6 +13,11 @@
     "isolatedModules": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["src/**/*.ts", "api/**/*.ts", "test/**/*.ts"],
+  "include": [
+    "src/**/*.ts",
+    "api/**/*.ts",
+    "test/**/*.ts",
+    ".cloudflare/types"
+  ],
   "exclude": ["node_modules", "infra"]
 }
