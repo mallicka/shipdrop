@@ -1,0 +1,23 @@
+{
+  "name": "shipdrop-infra",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AWS CDK v2 stack for ShipDrop (private S3 + CloudFront OAC + scoped deployer).",
+  "scripts": {
+    "build": "tsc",
+    "synth": "cdk synth",
+    "deploy": "cdk deploy",
+    "diff": "cdk diff",
+    "destroy": "cdk destroy"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.170.0",
+    "constructs": "^10.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "aws-cdk": "^2.170.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

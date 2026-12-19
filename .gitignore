@@ -1,0 +1,7 @@
+node_modules/
+infra/node_modules/
+infra/cdk.out/
+.freebuff/
+.vercel/
+dist/
+.DS_Store
