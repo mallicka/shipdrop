@@ -139,10 +139,20 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
   .empty { color: var(--muted); font-size: 13px; padding: 18px 12px; text-align: center; border: 1px dashed var(--border); border-radius: 10px; margin-top: 10px; }
   .site-card { border: 1px solid var(--border); border-radius: 12px; padding: 14px; background: #0b121b; margin-top: 10px; }
   .site-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+  .site-slug-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .site-slug { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; font-weight: 700; color: #cfe2ff; }
   .site-meta { color: var(--muted); font-size: 12px; margin-top: 3px; }
-  .site-actions { display: flex; gap: 7px; align-items: center; }
+  .site-actions { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
   .site-url { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: #8fb3d9; word-break: break-all; margin-top: 8px; }
+  .site-url-secondary { color: var(--muted); font-size: 11.5px; margin-top: 4px; }
+  .rename-form { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .rename-input { width: auto; min-width: 200px; max-width: 280px; min-height: 36px; padding: 6px 10px; font-size: 16px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .rename-form .btn { min-height: 36px; }
+  .rename-error { flex-basis: 100%; font-size: 12.5px; color: #fecaca; }
+  .result-direct { font-size: 12px; color: var(--muted); margin: -2px 0 10px; word-break: break-all; }
+  .result-direct a { color: #8fb3d9; }
+  .btn:focus-visible, a:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+  .visually-hidden { position: absolute; clip-path: inset(50%); overflow: hidden; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; white-space: nowrap; }
   .site-env { margin-top: 8px; font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
   .chip {
     background: rgba(34, 211, 238, 0.1); color: #67e8f9; border: 1px solid rgba(34, 211, 238, 0.25);
@@ -239,6 +249,7 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
     .topbar { padding-top: 20px; }
     .topbar-user { width: 100%; margin-left: 0; }
     .auth-gate-shell { padding: 22px 18px; }
+    .rename-input { width: 100%; max-width: none; }
   }
 </style>
 </head>
@@ -441,9 +452,27 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
   var profiles = [];
   var currentProfileId = null;
   var staged = [];
-  var authState = { authRequired: false, authenticated: false, user: null, mode: 'open' };
+  var authState = { authRequired: false, authenticated: false, user: null, mode: 'open', publicSitesEnabled: false };
   var pendingEmail = '';
   var workspaceReady = false;
+  var currentSites = [];
+
+  function sanitizeSlugClient(value) {
+    return String(value || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 63)
+      .replace(/-+$/g, '');
+  }
+
+  function publicSiteUrl(slug) {
+    var origin = '';
+    try { origin = window.location.origin; } catch (e) { origin = ''; }
+    return origin + '/sites/' + encodeURIComponent(slug) + '/';
+  }
 
   function $(id) { return document.getElementById(id); }
 
@@ -666,6 +695,7 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
       authState.authenticated = !!data.authenticated;
       authState.user = data.user || null;
       authState.mode = data.mode || 'open';
+      authState.publicSitesEnabled = !!data.publicSitesEnabled;
       if (data.configValid === false) {
         hideGate();
         $('workspace').hidden = true;
@@ -1271,7 +1301,17 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
       }
 
       setStatus($('deployStatus'), 'Deployed successfully.', 'ok');
-      var url = data.publicUrl;
+      var directUrl = data.publicUrl;
+      var customUrl = publicSiteUrl(data.slug);
+      var primaryUrl = authState.publicSitesEnabled ? customUrl : directUrl;
+      var urlHtml = authState.publicSitesEnabled
+        ? '<div class="result-url"><code>' + escapeHtml(customUrl) + '</code>' +
+          '<div class="result-direct"><span>Direct R2/S3:</span> <a href="' + escapeHtml(directUrl) +
+          '" target="_blank" rel="noopener">' + escapeHtml(directUrl) + '</a></div></div>'
+        : '<div class="result-url"><code>' + escapeHtml(directUrl) + '</code></div>';
+      var directAction = authState.publicSitesEnabled
+        ? '<a class="btn ghost" target="_blank" rel="noopener" href="' + escapeHtml(directUrl) + '">Direct R2/S3</a>'
+        : '';
       var envKeys = data.envKeys || [];
       var box = $('deployResult');
       var emailNote = '';
@@ -1285,16 +1325,17 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
       }
       box.innerHTML = '<div class="deploy-success">' +
         '<div class="result-title">✓ Site is live</div>' +
-        '<div class="result-url"><code>' + escapeHtml(url) + '</code></div>' +
+        urlHtml +
         '<div class="result-meta">slug <strong>' + escapeHtml(data.slug) + '</strong> · ' +
         escapeHtml(data.fileCount) + ' files · ' + escapeHtml(formatBytes(data.totalBytes)) +
         ' · ENV keys: ' + (envKeys.length ? escapeHtml(envKeys.join(', ')) : 'none') + '</div>' +
         emailNote +
         '<div class="result-actions">' +
-        '<a class="btn primary" target="_blank" rel="noopener" href="' + escapeHtml(url) + '">Open site</a>' +
+        '<a class="btn primary" target="_blank" rel="noopener" href="' + escapeHtml(primaryUrl) + '">Open site</a>' +
+        directAction +
         '<button class="btn ghost" id="copyResultBtn" type="button">Copy URL</button>' +
         '</div></div>';
-      $('copyResultBtn').addEventListener('click', function () { copyText(url); });
+      $('copyResultBtn').addEventListener('click', function () { copyText(primaryUrl); });
 
       staged = [];
       renderStaged();
@@ -1312,31 +1353,177 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
 
   function renderSites(sites) {
     var container = $('sitesList');
-    if (!sites || !sites.length) {
+    currentSites = sites || [];
+    if (!currentSites.length) {
       container.innerHTML = '<div class="empty">No sites deployed yet.</div>';
       return;
     }
-    container.innerHTML = sites.map(function (site) {
+    container.innerHTML = currentSites.map(function (site) {
       var envKeys = site.envKeys || [];
       var envHtml = envKeys.length
         ? envKeys.map(function (k) { return '<span class="chip">' + escapeHtml(k) + '</span>'; }).join('')
         : '<span>none</span>';
-      return '<div class="site-card">' +
+      var primaryUrl = authState.publicSitesEnabled ? publicSiteUrl(site.slug) : site.publicUrl;
+      var urlHtml = authState.publicSitesEnabled
+        ? '<div class="site-url"><span>' + escapeHtml(primaryUrl) + '</span>' +
+          '<div class="site-url-secondary">Direct R2/S3: ' + escapeHtml(site.publicUrl) + '</div></div>'
+        : '<div class="site-url">' + escapeHtml(site.publicUrl) + '</div>';
+      var directBtn = authState.publicSitesEnabled
+        ? '<a class="btn small ghost" href="' + escapeHtml(site.publicUrl) + '" target="_blank" rel="noopener">Direct R2/S3</a>'
+        : '';
+      return '<div class="site-card" data-slug="' + escapeHtml(site.slug) + '">' +
         '<div class="site-head">' +
-        '<div>' +
+        '<div class="site-identity">' +
+        '<div class="site-slug-row">' +
         '<div class="site-slug">' + escapeHtml(site.slug) + '</div>' +
+        '<button class="btn small ghost rename-site" type="button" data-slug="' + escapeHtml(site.slug) +
+        '" aria-label="Rename site ' + escapeHtml(site.slug) + '">Rename</button>' +
+        '</div>' +
         '<div class="site-meta">' + escapeHtml(formatDate(site.createdAt)) + ' · ' +
         escapeHtml(site.fileCount) + ' files · ' + escapeHtml(formatBytes(site.totalBytes)) + '</div>' +
         '</div>' +
         '<div class="site-actions">' +
-        '<a class="btn small ghost" href="' + escapeHtml(site.publicUrl) + '" target="_blank" rel="noopener">Open</a>' +
+        '<a class="btn small primary" href="' + escapeHtml(primaryUrl) + '" target="_blank" rel="noopener">Open</a>' +
+        directBtn +
         '<button class="btn small danger delete-site" type="button" data-slug="' + escapeHtml(site.slug) + '">Delete</button>' +
         '</div>' +
         '</div>' +
-        '<div class="site-url">' + escapeHtml(site.publicUrl) + '</div>' +
+        urlHtml +
         '<div class="site-env"><span>ENV:</span> ' + envHtml + '</div>' +
         '</div>';
     }).join('');
+  }
+
+  function focusRenameButton(slug) {
+    var cards = document.querySelectorAll('.site-card');
+    for (var i = 0; i < cards.length; i++) {
+      if (cards[i].getAttribute('data-slug') === slug) {
+        var btn = cards[i].querySelector('.rename-site');
+        if (btn) { btn.focus(); return; }
+      }
+    }
+  }
+
+  function openRenameEditor(slug) {
+    var cards = document.querySelectorAll('.site-card');
+    var card = null;
+    for (var i = 0; i < cards.length; i++) {
+      if (cards[i].getAttribute('data-slug') === slug) { card = cards[i]; break; }
+    }
+    if (!card) return;
+    var identity = card.querySelector('.site-identity');
+    if (!identity) return;
+    var inputId = 'rename-input-' + slug;
+    var errorId = 'rename-error-' + slug;
+    var form = document.createElement('form');
+    form.className = 'rename-form';
+    form.noValidate = true;
+    form.setAttribute('aria-label', 'Rename site ' + slug);
+    form.innerHTML = '<label class="visually-hidden" for="' + escapeHtml(inputId) + '">New slug</label>' +
+      '<input class="rename-input" type="text" id="' + escapeHtml(inputId) +
+      '" name="newSlug" value="' + escapeHtml(slug) +
+      '" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" aria-describedby="' +
+      escapeHtml(errorId) + '" required maxlength="63" />' +
+      '<button class="btn small primary" type="submit">Save</button>' +
+      '<button class="btn small ghost rename-cancel" type="button">Cancel</button>' +
+      '<div class="rename-error" id="' + escapeHtml(errorId) + '" role="alert" aria-live="assertive" hidden></div>';
+    identity.innerHTML = '';
+    identity.appendChild(form);
+    var input = form.querySelector('input');
+    var errorEl = form.querySelector('.rename-error');
+    var saveBtn = form.querySelector('button[type="submit"]');
+    var cancelBtn = form.querySelector('.rename-cancel');
+
+    function setRenameError(message) {
+      if (!message) {
+        errorEl.hidden = true;
+        errorEl.textContent = '';
+        input.removeAttribute('aria-invalid');
+        return;
+      }
+      errorEl.textContent = message;
+      errorEl.hidden = false;
+      input.setAttribute('aria-invalid', 'true');
+    }
+
+    function cancelRename() {
+      renderSites(currentSites);
+      focusRenameButton(slug);
+    }
+
+    input.addEventListener('input', function () {
+      if (!errorEl.hidden) setRenameError('');
+    });
+    input.addEventListener('keydown', function (event) {
+      if (event.isComposing) return;
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        submitRename();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        cancelRename();
+      }
+    });
+    cancelBtn.addEventListener('click', cancelRename);
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      submitRename();
+    });
+
+    async function submitRename() {
+      var raw = input.value;
+      var next = sanitizeSlugClient(raw);
+      if (!raw || !next || next !== raw) {
+        setRenameError('Use lowercase letters, numbers, and hyphens only.');
+        input.focus();
+        return;
+      }
+      if (next === slug) {
+        setRenameError('New slug must be different from the current slug.');
+        input.focus();
+        return;
+      }
+      saveBtn.disabled = true;
+      cancelBtn.disabled = true;
+      input.disabled = true;
+      setRenameError('');
+      try {
+        var res = await fetch('/api/sites/' + encodeURIComponent(slug), {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({ config: getConfig(), newSlug: next })
+        });
+        var data = await res.json().catch(function () { return { ok: false, error: 'Invalid server response' }; });
+        if (!res.ok || !data.ok) {
+          var message = (data && data.error) || ('Rename failed (HTTP ' + res.status + ')');
+          if ((data && data.code === 'MALFORMED_ALLOWED_EMAILS') || res.status === 401 || res.status === 403) {
+            surfaceApiFailure(res, data, 'Rename failed');
+          }
+          saveBtn.disabled = false;
+          cancelBtn.disabled = false;
+          input.disabled = false;
+          setRenameError(message);
+          input.focus();
+          return;
+        }
+        toast('Renamed ' + slug + ' to ' + data.slug);
+        if (data.emailNotification && data.emailNotification.sent === false && data.emailNotification.warning) {
+          showApiBanner('warn', 'Site renamed, but the notification email was not sent.', [data.emailNotification.warning]);
+        } else if (data.emailNotification && data.emailNotification.sent) {
+          clearApiBanner();
+        }
+        refreshSites();
+      } catch (e) {
+        saveBtn.disabled = false;
+        cancelBtn.disabled = false;
+        input.disabled = false;
+        setRenameError('Rename failed: ' + (e && e.message ? e.message : String(e)));
+        input.focus();
+      }
+    }
+
+    input.focus();
+    input.select();
   }
 
   async function refreshSites() {
@@ -1499,6 +1686,12 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
   $('sitesList').addEventListener('click', function (event) {
     var target = event.target;
     if (target && target.closest) {
+      var renameBtn = target.closest('.rename-site');
+      if (renameBtn) {
+        event.preventDefault();
+        openRenameEditor(renameBtn.getAttribute('data-slug'));
+        return;
+      }
       var btn = target.closest('.delete-site');
       if (btn) deleteSite(btn.getAttribute('data-slug'));
     }

@@ -49,6 +49,17 @@ export interface SendDeleteNotificationInput {
   env: RuntimeEnv;
 }
 
+export interface SendRenameNotificationInput {
+  to: string;
+  oldSlug: string;
+  newSlug: string;
+  publicUrl: string;
+  movedCount: number;
+  actorEmail: string;
+  timestamp: string;
+  env: RuntimeEnv;
+}
+
 export interface SendAuthErrorAlertInput {
   to?: string;
   kind: string;
@@ -344,6 +355,63 @@ Time: ${timestamp}`;
     return {
       sent: false,
       warning: `Delete notification failed: ${errorMessageFrom(error)}`,
+    };
+  }
+}
+
+export async function sendRenameNotification({
+  to,
+  oldSlug,
+  newSlug,
+  publicUrl,
+  movedCount,
+  actorEmail,
+  timestamp,
+  env,
+}: SendRenameNotificationInput): Promise<EmailOutcome> {
+  const recipient = recipientOrDefault(to, env);
+  const apiKey = env.RESEND_API_KEY?.trim();
+  if (!recipient) {
+    return { sent: false, warning: 'No recipient email is known; rename notification skipped.' };
+  }
+  if (!apiKey) {
+    return {
+      sent: false,
+      warning: 'RESEND_API_KEY is not configured; rename notification skipped.',
+    };
+  }
+
+  const safeOldSlug = escapeHtml(oldSlug);
+  const safeNewSlug = escapeHtml(newSlug);
+  const safeUrl = escapeHtml(publicUrl);
+  const safeActor = escapeHtml(actorEmail);
+  const safeTimestamp = escapeHtml(timestamp);
+  const subject = `ShipDrop: ${oldSlug} renamed to ${newSlug}`;
+  const html = renderLayout(
+    `Rename notification: ${oldSlug} -> ${newSlug}`,
+    `<h1 style="margin:0 0 10px;font-size:21px;line-height:1.25;color:#e8eef6;">Site renamed</h1>
+     <p style="margin:0 0 18px;color:#8a9bb0;font-size:14px;line-height:1.55;">A deployed static site was renamed in your bucket.</p>
+     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border:1px solid #1e2a3a;border-radius:12px;background:#0a111a;padding:6px 0;">
+       <tr><td style="padding:10px 16px;color:#8a9bb0;font-size:12px;">Old slug</td><td style="padding:10px 16px;color:#cfe2ff;font-size:13px;font-family:ui-monospace,Menlo,Consolas,monospace;">${safeOldSlug}</td></tr>
+       <tr><td style="padding:10px 16px;color:#8a9bb0;font-size:12px;">New slug</td><td style="padding:10px 16px;color:#cfe2ff;font-size:13px;font-family:ui-monospace,Menlo,Consolas,monospace;">${safeNewSlug}</td></tr>
+       <tr><td style="padding:10px 16px;color:#8a9bb0;font-size:12px;">Public URL</td><td style="padding:10px 16px;color:#67e8f9;font-size:13px;word-break:break-all;"><a href="${safeUrl}" style="color:#67e8f9;">${safeUrl}</a></td></tr>
+       <tr><td style="padding:10px 16px;color:#8a9bb0;font-size:12px;">Objects moved</td><td style="padding:10px 16px;color:#e8eef6;font-size:13px;">${escapeHtml(movedCount)}</td></tr>
+       <tr><td style="padding:10px 16px;color:#8a9bb0;font-size:12px;">Renamed by</td><td style="padding:10px 16px;color:#e8eef6;font-size:13px;">${safeActor}</td></tr>
+       <tr><td style="padding:10px 16px;color:#8a9bb0;font-size:12px;">Time</td><td style="padding:10px 16px;color:#e8eef6;font-size:13px;">${safeTimestamp}</td></tr>
+     </table>`
+  );
+  const text = `ShipDrop rename notification\nOld slug: ${oldSlug}\nNew slug: ${newSlug}\nPublic URL: ${publicUrl}\nObjects moved: ${movedCount}\nRenamed by: ${actorEmail}\nTime: ${timestamp}`;
+
+  try {
+    const outcome = await deliver(
+      { from: fromAddress(env), to: recipient, subject, html, text },
+      apiKey
+    );
+    return outcome.sent ? { sent: true } : { sent: false, warning: outcome.warning };
+  } catch (error) {
+    return {
+      sent: false,
+      warning: `Rename notification failed: ${errorMessageFrom(error)}`,
     };
   }
 }

@@ -15,6 +15,8 @@ export interface SiteMetadata {
   envKeys: string[];
   totalBytes: number;
   publicUrl: string;
+  updatedAt?: string;
+  spa?: boolean;
 }
 
 export interface DeployResult {
@@ -52,4 +54,13 @@ export interface DeleteResult {
 export interface ListSitesResult {
   ok: true;
   sites: SiteMetadata[];
+}
+
+export interface RenameResult {
+  ok: true;
+  oldSlug: string;
+  slug: string;
+  publicUrl: string;
+  movedCount: number;
+  updatedAt: string;
 }

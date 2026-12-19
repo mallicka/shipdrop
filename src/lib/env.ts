@@ -9,6 +9,8 @@ export interface RuntimeEnv {
   RESEND_ALERT_EMAIL?: string;
   BETTER_AUTH_SECRET?: string;
   BETTER_AUTH_URL?: string;
+  SHIPDROP_PUBLIC_BASE_URL?: string;
+  SHIPDROP_SITE_ROUTING_MODE?: string;
 }
 
 export const DEFAULT_RESEND_FROM_EMAIL = 'ShipDrop <shipdrop@cliniqx.ai>';
@@ -24,6 +26,8 @@ const ENV_KEYS = [
   'RESEND_ALERT_EMAIL',
   'BETTER_AUTH_SECRET',
   'BETTER_AUTH_URL',
+  'SHIPDROP_PUBLIC_BASE_URL',
+  'SHIPDROP_SITE_ROUTING_MODE',
 ] as const;
 
 type EnvKey = (typeof ENV_KEYS)[number];

@@ -13,6 +13,20 @@ function handler(event) {
     request.uri = uri + 'index.html';
     return request;
   }
+  var sitesMatch = /^\\/sites\\/([^/]+)(?:\\/(.*))?$/.exec(uri);
+  if (sitesMatch) {
+    var slug = sitesMatch[1];
+    var rest = sitesMatch[2] || '';
+    if (rest === '') {
+      request.uri = '/sites/' + slug + '/index.html';
+      return request;
+    }
+    var lastSegment = rest.split('/').pop() || '';
+    if (lastSegment.indexOf('.') === -1) {
+      request.uri = '/sites/' + slug + '/index.html';
+    }
+    return request;
+  }
   var lastSegment = uri.split('/').pop() || '';
   if (lastSegment.indexOf('.') === -1) {
     request.uri = uri + '/index.html';

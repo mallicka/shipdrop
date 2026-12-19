@@ -5,10 +5,14 @@ import {
   deploySite,
   formatStorageError,
   listSites,
+  renameSite,
+  SiteConflictError,
+  SiteNotFoundError,
   StorageConfigError,
   testConnection,
   validateStorageConfig,
 } from './lib/s3.js';
+import { handleSiteProxy } from './lib/site-proxy.js';
 import {
   generateSlug,
   normalizeFiles,
@@ -28,6 +32,7 @@ import {
   sendDeleteNotification,
   sendDeployNotification,
   sendOtpEmail,
+  sendRenameNotification,
 } from './lib/email.js';
 import {
   buildOtpChallengeCookie,
@@ -272,6 +277,7 @@ export function createApp() {
       configValid: parsed.ok,
       mode: parsed.mode,
       authenticated: false,
+      publicSitesEnabled: Boolean(env.SHIPDROP_PUBLIC_BASE_URL?.trim()),
     };
     if (!parsed.ok) {
       body.configError = parsed.error;
@@ -653,6 +659,72 @@ export function createApp() {
       return jsonError(formatStorageError(error), 502);
     }
   });
+
+  const handleRename = async (c: AppContext): Promise<Response> => {
+    const auth = await enforceAuth(c);
+    if (auth instanceof Response) return auth;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const config = parseStorageConfig(body.config ?? body.storage);
+      const oldParam = c.req.param('slug') ?? '';
+      const oldSlug = sanitizeSlug(oldParam);
+      if (!oldSlug || oldSlug !== oldParam) {
+        return jsonError('Invalid slug', 400);
+      }
+      const newRaw = body.newSlug;
+      if (typeof newRaw !== 'string') {
+        return jsonError('newSlug is required', 400);
+      }
+      const newSlug = sanitizeSlug(newRaw);
+      if (!newSlug || newSlug !== newRaw) {
+        return jsonError('Invalid new slug', 400);
+      }
+      if (newSlug === oldSlug) {
+        return jsonError('New slug must be different from the current slug', 400);
+      }
+
+      const result = await renameSite(config, oldSlug, newSlug);
+      const responseBody: JsonObject = { ...result };
+      if (auth.user) {
+        const emailNotification = await sendRenameNotification({
+          to: auth.user.email,
+          oldSlug: result.oldSlug,
+          newSlug: result.slug,
+          publicUrl: result.publicUrl,
+          movedCount: result.movedCount,
+          actorEmail: auth.user.email,
+          timestamp: result.updatedAt,
+          env: auth.env,
+        });
+        responseBody.emailNotification = emailNotification;
+      }
+      return jsonResponse(responseBody, 200);
+    } catch (error) {
+      if (error instanceof StorageConfigError) {
+        return jsonError(error.message, 400);
+      }
+      if (error instanceof SiteNotFoundError) {
+        return jsonError(error.message, 404);
+      }
+      if (error instanceof SiteConflictError) {
+        return jsonError(error.message, 409);
+      }
+      return jsonError(formatStorageError(error), 502);
+    }
+  };
+
+  app.patch('/api/sites/:slug', handleRename);
+  app.post('/api/sites/:slug/rename', handleRename);
+
+  // Public site routing. Never protected by the auth gate.
+  for (const method of ['GET', 'HEAD'] as const) {
+    app.on(method, '/sites/:slug', (c) =>
+      handleSiteProxy(c.req.raw, getRuntimeEnv(c))
+    );
+    app.on(method, '/sites/:slug/*', (c) =>
+      handleSiteProxy(c.req.raw, getRuntimeEnv(c))
+    );
+  }
 
   app.post('/api/sites/:slug/delete', async (c) => {
     const auth = await enforceAuth(c);

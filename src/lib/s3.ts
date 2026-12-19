@@ -11,6 +11,7 @@ import type {
   DeleteResult,
   DeployResult,
   NormalizedFile,
+  RenameResult,
   SiteMetadata,
   StorageConfig,
   TestConnectionResult,
@@ -23,6 +24,22 @@ export class StorageConfigError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'StorageConfigError';
+  }
+}
+
+export class SiteNotFoundError extends Error {
+  readonly status = 404;
+  constructor(slug: string) {
+    super(`Site "${slug}" not found`);
+    this.name = 'SiteNotFoundError';
+  }
+}
+
+export class SiteConflictError extends Error {
+  readonly status = 409;
+  constructor(slug: string) {
+    super(`A site with slug "${slug}" already exists`);
+    this.name = 'SiteConflictError';
   }
 }
 
@@ -183,6 +200,49 @@ async function readBodyAsString(body: unknown): Promise<string> {
     return new TextDecoder().decode(bytes);
   }
   return String(body);
+}
+
+async function readBodyAsBytes(body: unknown): Promise<Uint8Array> {
+  if (!body) return new Uint8Array();
+  const streamBody = body as {
+    transformToByteArray?: () => Promise<Uint8Array>;
+    arrayBuffer?: () => Promise<ArrayBuffer>;
+    [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
+  };
+  if (typeof streamBody.transformToByteArray === 'function') {
+    return await streamBody.transformToByteArray();
+  }
+  if (typeof streamBody[Symbol.asyncIterator] === 'function') {
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of body as AsyncIterable<unknown>) {
+      if (typeof chunk === 'string') {
+        chunks.push(new TextEncoder().encode(chunk));
+      } else if (chunk instanceof Uint8Array) {
+        chunks.push(chunk);
+      } else if (ArrayBuffer.isView(chunk)) {
+        const view = chunk as ArrayBufferView;
+        chunks.push(
+          new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice()
+        );
+      } else if (chunk instanceof ArrayBuffer) {
+        chunks.push(new Uint8Array(chunk));
+      }
+    }
+    let total = 0;
+    for (const chunk of chunks) total += chunk.byteLength;
+    const result = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      result.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return result;
+  }
+  if (typeof streamBody.arrayBuffer === 'function') {
+    return new Uint8Array(await streamBody.arrayBuffer());
+  }
+  if (typeof body === 'string') return new TextEncoder().encode(body);
+  return new Uint8Array();
 }
 
 export async function testConnection(config: StorageConfig): Promise<TestConnectionResult> {
@@ -455,6 +515,134 @@ export async function deleteSite(
     }
 
     return { ok: true, slug, deletedCount };
+  } finally {
+    client.destroy();
+  }
+}
+
+/**
+ * Rename a deployed site by copying all objects under `sites/<oldSlug>/` to
+ * `sites/<newSlug>/` and updating the manifest. Old objects are deleted only
+ * after every new object has been written successfully.
+ */
+export async function renameSite(
+  config: StorageConfig,
+  oldSlug: string,
+  newSlug: string
+): Promise<RenameResult> {
+  const client = createS3Client(config);
+  const bucket = config.bucket;
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const oldPrefix = `sites/${oldSlug}/`;
+  const newPrefix = `sites/${newSlug}/`;
+
+  try {
+    const keys: string[] = [];
+    let continuationToken: string | undefined;
+    do {
+      const response = await client.send(
+        new ListObjectsV2Command({
+          Bucket: bucket,
+          Prefix: oldPrefix,
+          ContinuationToken: continuationToken,
+        })
+      );
+      for (const obj of response.Contents ?? []) {
+        if (obj.Key && obj.Key.startsWith(oldPrefix)) keys.push(obj.Key);
+      }
+      continuationToken = response.IsTruncated
+        ? response.NextContinuationToken
+        : undefined;
+    } while (continuationToken);
+
+    if (keys.length === 0) {
+      throw new SiteNotFoundError(oldSlug);
+    }
+
+    const targetCheck = await client.send(
+      new ListObjectsV2Command({
+        Bucket: bucket,
+        Prefix: newPrefix,
+        MaxKeys: 1,
+      })
+    );
+    if ((targetCheck.Contents ?? []).length > 0) {
+      throw new SiteConflictError(newSlug);
+    }
+
+    const updatedAt = new Date().toISOString();
+    const publicUrl = computePublicUrl(config, newSlug);
+    let movedCount = 0;
+
+    for (const key of keys) {
+      const rest = key.slice(oldPrefix.length);
+      if (!rest) continue;
+      const object = await client.send(
+        new GetObjectCommand({ Bucket: bucket, Key: key })
+      );
+      let bodyBytes = await readBodyAsBytes(object.Body);
+      const contentType = object.ContentType || 'application/octet-stream';
+      const cacheControl = object.CacheControl;
+
+      if (rest === '_shipdrop.json') {
+        try {
+          const manifest = JSON.parse(decoder.decode(bodyBytes)) as Record<string, unknown>;
+          if (manifest && typeof manifest === 'object' && !Array.isArray(manifest)) {
+            const updated = {
+              ...manifest,
+              slug: newSlug,
+              publicUrl,
+              updatedAt,
+            };
+            bodyBytes = encoder.encode(JSON.stringify(updated, null, 2));
+          }
+        } catch {
+          // Keep the original manifest bytes if they are not valid JSON.
+        }
+      }
+
+      await client.send(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: newPrefix + rest,
+          Body: bodyBytes,
+          ContentType: contentType,
+          CacheControl: cacheControl,
+        })
+      );
+      movedCount += 1;
+    }
+
+    for (let i = 0; i < keys.length; i += 1000) {
+      const batch = keys.slice(i, i + 1000);
+      try {
+        await client.send(
+          new DeleteObjectsCommand({
+            Bucket: bucket,
+            Delete: {
+              Objects: batch.map((Key) => ({ Key })),
+              Quiet: false,
+            },
+          })
+        );
+      } catch {
+        for (const key of batch) {
+          await client.send(
+            new DeleteObjectCommand({ Bucket: bucket, Key: key })
+          );
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      oldSlug,
+      slug: newSlug,
+      publicUrl,
+      movedCount,
+      updatedAt,
+    };
   } finally {
     client.destroy();
   }
