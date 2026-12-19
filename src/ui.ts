@@ -58,7 +58,7 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
   .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .field { display: flex; flex-direction: column; }
   .field label { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 6px; font-weight: 600; }
-  input[type="text"], input[type="password"], input[type="url"], select, textarea {
+  input[type="text"], input[type="password"], input[type="url"], input[type="email"], select, textarea {
     width: 100%; background: #0a111a; border: 1px solid var(--border-strong);
     color: var(--text); border-radius: 9px; padding: 10px 12px;
     font: inherit; font-size: 13.5px; transition: border-color 0.15s, box-shadow 0.15s;
@@ -157,11 +157,88 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
   .toast.hide { opacity: 0; transform: translateY(6px); }
   footer { color: #5f7188; font-size: 12px; text-align: center; padding: 10px 0 0; }
   .divider { height: 1px; background: var(--border); margin: 14px 0; }
+  [hidden] { display: none !important; }
+  .topbar-user { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .user-chip {
+    font-size: 12.5px; color: #cfe2ff; background: rgba(76, 141, 255, 0.12);
+    border: 1px solid rgba(76, 141, 255, 0.3); padding: 5px 10px; border-radius: 999px;
+    max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .config-error-panel {
+    background: linear-gradient(180deg, #2a1015, #1a0b10);
+    border: 1px solid rgba(248, 113, 113, 0.55);
+    border-left: 4px solid #f87171;
+    border-radius: var(--radius); padding: 20px 22px; margin-bottom: 18px;
+    box-shadow: 0 16px 40px rgba(248, 113, 113, 0.12);
+  }
+  .config-error-head { display: flex; align-items: flex-start; gap: 12px; }
+  .config-error-mark {
+    flex: none; width: 30px; height: 30px; border-radius: 8px;
+    background: rgba(248, 113, 113, 0.18); border: 1px solid rgba(248, 113, 113, 0.55);
+    color: #fecaca; font-weight: 800; display: flex; align-items: center; justify-content: center;
+  }
+  .config-error-panel h2 { margin: 0 0 4px; font-size: 17px; color: #fee2e2; }
+  .config-error-lead { margin: 0; color: #fecaca; font-size: 13.5px; line-height: 1.5; }
+  .config-error-sub { margin: 14px 0 6px; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; color: #fca5a5; font-weight: 700; }
+  .config-error-list { margin: 12px 0 0; padding-left: 20px; color: #fecaca; font-size: 13px; line-height: 1.55; }
+  .config-error-list code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: rgba(8, 12, 18, 0.6); padding: 1px 5px; border-radius: 5px; color: #fde68a; }
+  .config-error-format {
+    margin-top: 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    background: rgba(8, 12, 18, 0.6); border: 1px solid rgba(248, 113, 113, 0.3); border-radius: 10px; padding: 10px 12px;
+  }
+  .config-error-format span { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; color: #fca5a5; font-weight: 700; }
+  .config-error-format code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #fde68a; font-size: 13px; }
+  .api-banner {
+    border-radius: 12px; padding: 12px 14px; margin-bottom: 16px; font-size: 13px; line-height: 1.5;
+    border: 1px solid rgba(248, 113, 113, 0.4); background: rgba(248, 113, 113, 0.09); color: #fecaca;
+  }
+  .api-banner.warn { border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.09); color: #fde68a; }
+  .api-banner.info { border-color: rgba(76, 141, 255, 0.4); background: rgba(76, 141, 255, 0.09); color: #bfdbfe; }
+  .api-banner-title { font-weight: 700; }
+  .api-banner-list { margin: 8px 0 0; padding-left: 20px; }
+  .auth-gate { display: flex; justify-content: center; padding: 26px 0 14px; }
+  .auth-gate-shell {
+    width: 100%; max-width: 470px;
+    background: linear-gradient(180deg, #111a26, #0b121b);
+    border: 1px solid var(--border-strong); border-radius: 18px;
+    padding: 28px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+  }
+  .auth-gate-head { margin-bottom: 18px; }
+  .auth-gate-head h2 { font-size: 21px; letter-spacing: -0.015em; margin: 0 0 6px; }
+  .auth-gate-head .hint { font-size: 13.5px; line-height: 1.5; }
+  .auth-form { display: flex; flex-direction: column; gap: 14px; }
+  .auth-submit { width: 100%; min-height: 44px; font-size: 14px; }
+  .auth-error {
+    margin-bottom: 14px; padding: 11px 13px; border-radius: 10px; font-size: 13px; line-height: 1.5;
+    background: rgba(248, 113, 113, 0.1); border: 1px solid rgba(248, 113, 113, 0.45); color: #fecaca;
+  }
+  .auth-error strong { display: block; color: #fee2e2; }
+  .auth-error ul { margin: 8px 0 0; padding-left: 18px; }
+  .auth-notice {
+    margin-bottom: 14px; padding: 10px 12px; border-radius: 10px; font-size: 13px;
+    background: rgba(52, 211, 153, 0.09); border: 1px solid rgba(52, 211, 153, 0.3); color: #a7f3d0;
+  }
+  .auth-sent-to { font-size: 13px; color: var(--muted); }
+  .auth-sent-to strong { color: #cfe2ff; font-weight: 600; }
+  .auth-alt-actions { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  #authOtp { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 22px; letter-spacing: 0.32em; text-align: center; min-height: 52px; padding: 10px 12px 10px 20px; }
+  .preset-callout {
+    margin-top: 14px; padding: 11px 13px; border-radius: 10px; font-size: 12.5px; line-height: 1.55;
+    background: rgba(34, 211, 238, 0.07); border: 1px solid rgba(34, 211, 238, 0.25); color: #a5f3fc;
+  }
+  .preset-callout code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #67e8f9; }
+  .email-warning {
+    margin-top: 10px; padding: 9px 11px; border-radius: 9px; font-size: 12.5px;
+    background: rgba(251, 191, 36, 0.09); border: 1px solid rgba(251, 191, 36, 0.35); color: #fde68a;
+  }
+  .email-sent { margin-top: 10px; font-size: 12.5px; color: #a7f3d0; }
   @media (max-width: 720px) {
     .grid-2 { grid-template-columns: 1fr; }
     .checkbox-row { padding-top: 0; }
     .env-row { grid-template-columns: 1fr; }
     .topbar { padding-top: 20px; }
+    .topbar-user { width: 100%; margin-left: 0; }
+    .auth-gate-shell { padding: 22px 18px; }
   }
 </style>
 </head>
@@ -171,12 +248,51 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
       <div class="brand-mark">↑</div>
       <div>
         <h1 class="brand-title">Ship<span>Drop</span></h1>
-        <p class="brand-sub">Publish static sites straight to your own S3 or MinIO bucket. No accounts, no server storage.</p>
+        <p class="brand-sub">Publish static sites straight to your own S3, R2, or MinIO bucket. Credentials stay in your browser.</p>
+      </div>
+      <div class="topbar-user" id="authUserArea" hidden>
+        <span class="user-chip" id="authUserEmail" title="Signed-in user"></span>
+        <button class="btn small ghost" id="signOutBtn" type="button">Sign Out</button>
       </div>
     </div>
   </header>
 
   <main class="wrap">
+    <section class="config-error-panel" id="configErrorPanel" role="alert" aria-live="assertive" hidden></section>
+    <div class="api-banner" id="apiBanner" role="alert" aria-live="assertive" hidden></div>
+
+    <section class="auth-gate" id="authGate" hidden aria-labelledby="authGateTitle">
+      <div class="auth-gate-shell">
+        <div class="auth-gate-head">
+          <h2 id="authGateTitle">Sign in to ShipDrop</h2>
+          <p class="hint" id="authGateSub">We will email you a 6-digit code. No password needed.</p>
+        </div>
+        <div class="auth-notice" id="authNotice" role="status" aria-live="polite" hidden></div>
+        <div class="auth-error" id="authError" role="alert" aria-live="assertive" hidden></div>
+        <form class="auth-form" id="emailForm" novalidate>
+          <div class="field">
+            <label for="authEmail">Email address</label>
+            <input type="email" id="authEmail" name="email" placeholder="you@example.com" autocomplete="email" inputmode="email" required />
+          </div>
+          <button class="btn primary auth-submit" id="sendCodeBtn" type="submit">Send 6-digit code</button>
+        </form>
+        <form class="auth-form" id="otpForm" hidden novalidate>
+          <div class="auth-sent-to">Code sent to <strong id="otpSentEmail"></strong></div>
+          <div class="field">
+            <label for="authOtp">Verification code</label>
+            <p class="hint" id="authOtpHint">Enter the 6-digit code from your email. It expires in 10 minutes.</p>
+            <input type="text" id="authOtp" name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="000000" aria-describedby="authOtpHint" required />
+          </div>
+          <button class="btn primary auth-submit" id="verifyCodeBtn" type="submit">Verify &amp; Sign In</button>
+          <div class="auth-alt-actions">
+            <button class="btn ghost small" id="changeEmailBtn" type="button">Change email</button>
+            <button class="btn ghost small" id="resendCodeBtn" type="button">Resend code</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <div id="workspace" hidden>
     <section class="card" id="storageCard">
       <div class="card-head">
         <div>
@@ -228,9 +344,14 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
         </div>
       </div>
 
+      <div class="preset-callout" id="r2Hint" hidden>
+        <strong>Cloudflare R2 tip:</strong> replace <code>&lt;ACCOUNT_ID&gt;</code> in the endpoint with your R2 account ID, set Access Key ID / Secret Access Key to an R2 API token, and keep Force Path Style off. For the Public Base URL, use your bucket's public <code>r2.dev</code> URL or a custom domain (for example <code>https://pub-xxxx.r2.dev</code>).
+      </div>
+
       <div class="row mt">
         <button class="btn primary" id="saveProfileBtn" type="button">Save Profile</button>
         <button class="btn" id="presetBtn" type="button">⚡ Local MinIO Preset</button>
+        <button class="btn" id="r2PresetBtn" type="button">☁ Cloudflare R2 Preset</button>
         <button class="btn" id="testConnectionBtn" type="button">Test Connection</button>
         <button class="btn ghost" id="exportBtn" type="button">Export Settings (JSON)</button>
         <button class="btn ghost" id="importBtn" type="button">Import Settings (JSON)</button>
@@ -304,6 +425,7 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
     </section>
 
     <footer>ShipDrop · stateless publishing · your bucket, your keys, your data</footer>
+    </div>
   </main>
 
   <div class="toasts" id="toasts"></div>
@@ -319,6 +441,9 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
   var profiles = [];
   var currentProfileId = null;
   var staged = [];
+  var authState = { authRequired: false, authenticated: false, user: null, mode: 'open' };
+  var pendingEmail = '';
+  var workspaceReady = false;
 
   function $(id) { return document.getElementById(id); }
 
@@ -359,6 +484,232 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
   function setStatus(el, message, kind) {
     el.textContent = message || '';
     el.className = 'status' + (kind ? ' ' + kind : '');
+  }
+
+  /* ---------- Error surfacing & auth state ---------- */
+
+  function malformedDetails(data) {
+    var lines = [];
+    if (data && data.details && data.details.length) {
+      lines = lines.concat(data.details);
+    }
+    if (data && data.invalidTokens && data.invalidTokens.length) {
+      data.invalidTokens.forEach(function (t) {
+        lines.push('Token ' + t.index + (t.value ? ' ("' + t.value + '")' : '') + ': ' + t.reason);
+      });
+    }
+    if (data && data.expectedFormat) {
+      lines.push('Expected format: ' + data.expectedFormat);
+    }
+    return lines;
+  }
+
+  function showConfigError(data) {
+    var panel = $('configErrorPanel');
+    var error = (data && (data.configError || data.error)) || 'ALLOWED_EMAILS is invalid.';
+    var details = (data && data.details) || [];
+    var tokens = (data && data.invalidTokens) || [];
+    var expected = (data && data.expectedFormat) || 'alice@example.com, bob@example.com';
+    var html = '<div class="config-error-head">' +
+      '<span class="config-error-mark" aria-hidden="true">!</span>' +
+      '<div><h2>ALLOWED_EMAILS Configuration Error</h2>' +
+      '<p class="config-error-lead">' + escapeHtml(error) + '</p></div></div>';
+    if (details.length) {
+      html += '<ul class="config-error-list">' + details.map(function (d) {
+        return '<li>' + escapeHtml(d) + '</li>';
+      }).join('') + '</ul>';
+    }
+    if (tokens.length) {
+      html += '<div class="config-error-sub">Invalid tokens</div><ul class="config-error-list">' +
+        tokens.map(function (t) {
+          return '<li><code>#' + escapeHtml(t.index) + '</code> ' +
+            (t.value ? '<code>' + escapeHtml(t.value) + '</code> ' : '') +
+            escapeHtml(t.reason) + '</li>';
+        }).join('') + '</ul>';
+    }
+    html += '<div class="config-error-format"><span>Expected format</span><code>' +
+      escapeHtml(expected) + '</code></div>';
+    panel.innerHTML = html;
+    panel.hidden = false;
+  }
+
+  function hideConfigError() {
+    var panel = $('configErrorPanel');
+    panel.hidden = true;
+    panel.innerHTML = '';
+  }
+
+  function showApiBanner(kind, message, lines) {
+    var el = $('apiBanner');
+    if (!message) {
+      el.hidden = true;
+      el.innerHTML = '';
+      el.className = 'api-banner';
+      return;
+    }
+    el.className = 'api-banner' + (kind && kind !== 'err' ? ' ' + kind : '');
+    var html = '<div class="api-banner-title">' + escapeHtml(message) + '</div>';
+    if (lines && lines.length) {
+      html += '<ul class="api-banner-list">' + lines.map(function (line) {
+        return '<li>' + escapeHtml(line) + '</li>';
+      }).join('') + '</ul>';
+    }
+    el.innerHTML = html;
+    el.hidden = false;
+  }
+
+  function clearApiBanner() {
+    showApiBanner('err', '', []);
+  }
+
+  function surfaceApiFailure(res, data, fallback) {
+    var message = (data && data.error) || (fallback || ('Request failed (HTTP ' + res.status + ')'));
+    if (data && data.code === 'MALFORMED_ALLOWED_EMAILS') {
+      showConfigError(data);
+      hideGate();
+      $('workspace').hidden = true;
+    } else {
+      showApiBanner('err', message, malformedDetails(data));
+    }
+    if (res.status === 401 || (data && data.code === 'EMAIL_NOT_ALLOWED')) {
+      loadAuthStatus();
+    }
+    return message;
+  }
+
+  function setAuthError(message, lines) {
+    var el = $('authError');
+    if (!message) {
+      el.hidden = true;
+      el.innerHTML = '';
+      return;
+    }
+    var html = '<strong>' + escapeHtml(message) + '</strong>';
+    if (lines && lines.length) {
+      html += '<ul>' + lines.map(function (l) { return '<li>' + escapeHtml(l) + '</li>'; }).join('') + '</ul>';
+    }
+    el.innerHTML = html;
+    el.hidden = false;
+  }
+
+  function setAuthNotice(message) {
+    var el = $('authNotice');
+    if (!message) {
+      el.hidden = true;
+      el.textContent = '';
+      return;
+    }
+    el.textContent = message;
+    el.hidden = false;
+  }
+
+  function showGateStep1(message) {
+    $('authGate').hidden = false;
+    $('emailForm').hidden = false;
+    $('otpForm').hidden = true;
+    setAuthNotice('');
+    setAuthError(message || '', []);
+    try { $('authEmail').focus(); } catch (e) {}
+  }
+
+  function showGateStep2(email) {
+    $('authGate').hidden = false;
+    $('emailForm').hidden = true;
+    $('otpForm').hidden = false;
+    $('otpSentEmail').textContent = email;
+    $('authOtp').value = '';
+    setAuthError('', []);
+    setAuthNotice('Verification code sent. Check your inbox.');
+    setTimeout(function () { try { $('authOtp').focus(); } catch (e) {} }, 0);
+  }
+
+  function hideGate() {
+    $('authGate').hidden = true;
+    setAuthError('', []);
+    setAuthNotice('');
+  }
+
+  async function requestOtp(email) {
+    var res = await fetch('/api/auth/email-otp/send-verification-otp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ email: email, type: 'sign-in' })
+    });
+    var data = await res.json().catch(function () { return { ok: false, error: 'Invalid server response' }; });
+    if (!res.ok || !data.ok) {
+      if (data && data.code === 'MALFORMED_ALLOWED_EMAILS') {
+        hideGate();
+        $('workspace').hidden = true;
+        showConfigError(data);
+        return false;
+      }
+      setAuthError((data && data.error) || ('Could not send code (HTTP ' + res.status + ')'), malformedDetails(data));
+      return false;
+    }
+    pendingEmail = email;
+    $('authEmail').value = email;
+    showGateStep2(email);
+    return true;
+  }
+
+  async function loadAuthStatus() {
+    try {
+      var res = await fetch('/api/auth/status', { headers: { accept: 'application/json' } });
+      var data = await res.json().catch(function () { return { ok: false, error: 'Invalid server response' }; });
+      if (!res.ok || !data.ok) {
+        hideGate();
+        $('workspace').hidden = true;
+        showApiBanner('err', data.error || ('Could not check auth status (HTTP ' + res.status + ')'), []);
+        return;
+      }
+      authState.authRequired = !!data.authRequired;
+      authState.authenticated = !!data.authenticated;
+      authState.user = data.user || null;
+      authState.mode = data.mode || 'open';
+      if (data.configValid === false) {
+        hideGate();
+        $('workspace').hidden = true;
+        $('authUserArea').hidden = true;
+        showConfigError(data);
+        return;
+      }
+      hideConfigError();
+      if (data.authRequired && !data.authenticated) {
+        $('workspace').hidden = true;
+        $('authUserArea').hidden = true;
+        showGateStep1('');
+        return;
+      }
+      hideGate();
+      $('authUserArea').hidden = !(data.authRequired && data.authenticated);
+      if (data.user && data.user.email) {
+        $('authUserEmail').textContent = data.user.email;
+      }
+      $('workspace').hidden = false;
+      clearApiBanner();
+      await initWorkspaceData();
+    } catch (e) {
+      hideGate();
+      $('workspace').hidden = true;
+      showApiBanner('err', 'Could not check authentication status: ' + (e && e.message ? e.message : String(e)), []);
+    }
+  }
+
+  async function initWorkspaceData() {
+    if (workspaceReady) {
+      if (profiles.length) await refreshSites();
+      return;
+    }
+    workspaceReady = true;
+    await loadProfiles().then(function () {
+      if (!profiles.length) {
+        setStatus($('profileStatus'), 'No storage profiles yet. Click "Local MinIO Preset" or fill in your S3 details.', 'info');
+      } else if (currentProfileId) {
+        refreshSites();
+      }
+    }).catch(function (e) {
+      setStatus($('profileStatus'), 'Could not open browser storage: ' + (e && e.message ? e.message : String(e)), 'err');
+    });
   }
 
   /* ---------- IndexedDB ---------- */
@@ -476,6 +827,25 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
       forcePathStyle: true,
       publicBaseUrl: 'http://localhost:9000/shipdrop'
     });
+    $('pfEndpoint').placeholder = 'http://localhost:9000';
+    $('pfPublicBaseUrl').placeholder = 'https://dxxxx.cloudfront.net';
+    $('r2Hint').hidden = true;
+  }
+
+  function fillR2Preset() {
+    fillForm({
+      name: 'Cloudflare R2',
+      endpoint: 'https://<ACCOUNT_ID>.r2.cloudflarestorage.com',
+      region: 'auto',
+      bucket: 'shipdrop',
+      accessKeyId: '',
+      secretAccessKey: '',
+      forcePathStyle: false,
+      publicBaseUrl: ''
+    });
+    $('pfEndpoint').placeholder = 'https://<ACCOUNT_ID>.r2.cloudflarestorage.com';
+    $('pfPublicBaseUrl').placeholder = 'https://pub-xxxx.r2.dev';
+    $('r2Hint').hidden = false;
   }
 
   function renderProfileSelect() {
@@ -591,9 +961,11 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
       });
       var data = await res.json().catch(function () { return { ok: false, error: 'Invalid server response' }; });
       if (res.ok && data.ok) {
+        clearApiBanner();
         setStatus($('profileStatus'), 'Connection OK · bucket "' + data.bucket + '" at ' + data.endpoint, 'ok');
       } else {
-        setStatus($('profileStatus'), 'Connection failed: ' + (data.error || ('HTTP ' + res.status)), 'err');
+        var connErr = surfaceApiFailure(res, data, 'Connection failed');
+        setStatus($('profileStatus'), 'Connection failed: ' + connErr, 'err');
       }
     } catch (e) {
       setStatus($('profileStatus'), 'Connection failed: ' + (e && e.message ? e.message : String(e)), 'err');
@@ -893,7 +1265,8 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
       var res = await fetch('/api/deploy', { method: 'POST', body: form });
       var data = await res.json().catch(function () { return { ok: false, error: 'Invalid server response' }; });
       if (!res.ok || !data.ok) {
-        setStatus($('deployStatus'), 'Deploy failed: ' + (data.error || ('HTTP ' + res.status)), 'err');
+        var deployErr = surfaceApiFailure(res, data, 'Deploy failed');
+        setStatus($('deployStatus'), 'Deploy failed: ' + deployErr, 'err');
         return;
       }
 
@@ -901,12 +1274,22 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
       var url = data.publicUrl;
       var envKeys = data.envKeys || [];
       var box = $('deployResult');
+      var emailNote = '';
+      if (data.emailNotification && data.emailNotification.sent === false && data.emailNotification.warning) {
+        emailNote = '<div class="email-warning" role="status">Deploy notification email was not sent: ' +
+          escapeHtml(data.emailNotification.warning) + '</div>';
+        showApiBanner('warn', 'Site deployed, but the notification email was not sent.', [data.emailNotification.warning]);
+      } else if (data.emailNotification && data.emailNotification.sent) {
+        emailNote = '<div class="email-sent">Deploy notification email sent.</div>';
+        clearApiBanner();
+      }
       box.innerHTML = '<div class="deploy-success">' +
         '<div class="result-title">✓ Site is live</div>' +
         '<div class="result-url"><code>' + escapeHtml(url) + '</code></div>' +
         '<div class="result-meta">slug <strong>' + escapeHtml(data.slug) + '</strong> · ' +
         escapeHtml(data.fileCount) + ' files · ' + escapeHtml(formatBytes(data.totalBytes)) +
         ' · ENV keys: ' + (envKeys.length ? escapeHtml(envKeys.join(', ')) : 'none') + '</div>' +
+        emailNote +
         '<div class="result-actions">' +
         '<a class="btn primary" target="_blank" rel="noopener" href="' + escapeHtml(url) + '">Open site</a>' +
         '<button class="btn ghost" id="copyResultBtn" type="button">Copy URL</button>' +
@@ -974,7 +1357,8 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
       });
       var data = await res.json().catch(function () { return { ok: false, error: 'Invalid server response' }; });
       if (!res.ok || !data.ok) {
-        $('sitesList').innerHTML = '<div class="empty">Could not load sites: ' + escapeHtml(data.error || ('HTTP ' + res.status)) + '</div>';
+        var sitesErr = surfaceApiFailure(res, data, 'Could not load sites');
+        $('sitesList').innerHTML = '<div class="empty">Could not load sites: ' + escapeHtml(sitesErr) + '</div>';
         return;
       }
       renderSites(data.sites || []);
@@ -1001,10 +1385,16 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
       });
       var data = await res.json().catch(function () { return { ok: false, error: 'Invalid server response' }; });
       if (!res.ok || !data.ok) {
-        toast('Delete failed: ' + (data.error || ('HTTP ' + res.status)));
+        var delErr = surfaceApiFailure(res, data, 'Delete failed');
+        toast('Delete failed: ' + delErr);
         return;
       }
       toast('Deleted ' + slug + ' (' + data.deletedCount + ' objects)');
+      if (data.emailNotification && data.emailNotification.sent === false && data.emailNotification.warning) {
+        showApiBanner('warn', 'Site deleted, but the notification email was not sent.', [data.emailNotification.warning]);
+      } else if (data.emailNotification && data.emailNotification.sent) {
+        clearApiBanner();
+      }
       refreshSites();
     } catch (e) {
       toast('Delete failed: ' + (e && e.message ? e.message : String(e)));
@@ -1018,6 +1408,10 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
   $('presetBtn').addEventListener('click', function () {
     fillPreset();
     setStatus($('profileStatus'), 'Local MinIO preset filled. Click "Save Profile" to keep it.', 'info');
+  });
+  $('r2PresetBtn').addEventListener('click', function () {
+    fillR2Preset();
+    setStatus($('profileStatus'), 'Cloudflare R2 preset filled. Replace <ACCOUNT_ID>, add your R2 API token keys, then click "Save Profile".', 'info');
   });
   $('testConnectionBtn').addEventListener('click', testConnection);
   $('exportBtn').addEventListener('click', exportProfiles);
@@ -1110,17 +1504,114 @@ export const UI_HTML = String.raw`<!DOCTYPE html>
     }
   });
 
-  addEnvRow('', '');
-
-  loadProfiles().then(function () {
-    if (!profiles.length) {
-      setStatus($('profileStatus'), 'No storage profiles yet. Click "Local MinIO Preset" or fill in your S3 details.', 'info');
-    } else if (currentProfileId) {
-      refreshSites();
+  $('emailForm').addEventListener('submit', async function (event) {
+    event.preventDefault();
+    var email = $('authEmail').value.trim();
+    if (!email) {
+      setAuthError('Enter your email address.', []);
+      return;
     }
-  }).catch(function (e) {
-    setStatus($('profileStatus'), 'Could not open browser storage: ' + (e && e.message ? e.message : String(e)), 'err');
+    var btn = $('sendCodeBtn');
+    btn.disabled = true;
+    setAuthNotice('');
+    try {
+      await requestOtp(email);
+    } catch (e) {
+      setAuthError('Could not send code: ' + (e && e.message ? e.message : String(e)), []);
+    } finally {
+      btn.disabled = false;
+    }
   });
+
+  $('otpForm').addEventListener('submit', async function (event) {
+    event.preventDefault();
+    var otp = $('authOtp').value.trim();
+    if (!/^[0-9]{6}$/.test(otp)) {
+      setAuthError('Enter the 6-digit code from your email.', []);
+      return;
+    }
+    var btn = $('verifyCodeBtn');
+    btn.disabled = true;
+    try {
+      var res = await fetch('/api/auth/sign-in/email-otp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ email: pendingEmail, otp: otp })
+      });
+      var data = await res.json().catch(function () { return { ok: false, error: 'Invalid server response' }; });
+      if (!res.ok || !data.ok) {
+        if (data && data.code === 'MALFORMED_ALLOWED_EMAILS') {
+          hideGate();
+          $('workspace').hidden = true;
+          showConfigError(data);
+          return;
+        }
+        setAuthError((data && data.error) || ('Sign in failed (HTTP ' + res.status + ')'), malformedDetails(data));
+        return;
+      }
+      authState.authenticated = true;
+      authState.user = data.user || { email: pendingEmail };
+      clearApiBanner();
+      hideGate();
+      $('authUserArea').hidden = false;
+      $('authUserEmail').textContent = (authState.user && authState.user.email) || pendingEmail;
+      $('workspace').hidden = false;
+      toast('Signed in');
+      await initWorkspaceData();
+    } catch (e) {
+      setAuthError('Sign in failed: ' + (e && e.message ? e.message : String(e)), []);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('changeEmailBtn').addEventListener('click', function () {
+    pendingEmail = '';
+    showGateStep1('');
+  });
+
+  $('resendCodeBtn').addEventListener('click', async function () {
+    if (!pendingEmail) {
+      showGateStep1('Enter your email address first.');
+      return;
+    }
+    var btn = $('resendCodeBtn');
+    btn.disabled = true;
+    try {
+      await requestOtp(pendingEmail);
+    } catch (e) {
+      setAuthError('Could not resend code: ' + (e && e.message ? e.message : String(e)), []);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('signOutBtn').addEventListener('click', async function () {
+    var btn = $('signOutBtn');
+    btn.disabled = true;
+    try {
+      await fetch('/api/auth/sign-out', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}'
+      });
+      authState.authenticated = false;
+      authState.user = null;
+      pendingEmail = '';
+      $('authUserArea').hidden = true;
+      $('workspace').hidden = true;
+      clearApiBanner();
+      showGateStep1('');
+      toast('Signed out');
+    } catch (e) {
+      showApiBanner('err', 'Sign out failed: ' + (e && e.message ? e.message : String(e)), []);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  addEnvRow('', '');
+  loadAuthStatus();
 })();
 </script>
 </body>
