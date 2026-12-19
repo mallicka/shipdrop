@@ -14,10 +14,10 @@ import type {
   SiteMetadata,
   StorageConfig,
   TestConnectionResult,
-} from './types';
-import { getCacheControl, getContentType } from './mime';
-import { injectEnvIntoHtml, generateEnvJs } from './env-inject';
-import { isHtmlPath } from './normalize';
+} from './types.js';
+import { getCacheControl, getContentType } from './mime.js';
+import { injectEnvIntoHtml, generateEnvJs } from './env-inject.js';
+import { isHtmlPath } from './normalize.js';
 
 export class StorageConfigError extends Error {
   constructor(message: string) {

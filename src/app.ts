@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { UI_HTML } from './ui';
+import { UI_HTML } from './ui.js';
 import {
   deleteSite,
   deploySite,
@@ -8,14 +8,14 @@ import {
   StorageConfigError,
   testConnection,
   validateStorageConfig,
-} from './lib/s3';
+} from './lib/s3.js';
 import {
   generateSlug,
   normalizeFiles,
   NormalizeError,
   sanitizeSlug,
-} from './lib/normalize';
-import type { InputFile, StorageConfig } from './lib/types';
+} from './lib/normalize.js';
+import type { InputFile, StorageConfig } from './lib/types.js';
 
 type JsonObject = Record<string, unknown>;
 

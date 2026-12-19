@@ -1,5 +1,5 @@
 import { unzipSync } from 'fflate';
-import type { InputFile, NormalizedFile } from './types';
+import type { InputFile, NormalizedFile } from './types.js';
 
 export class NormalizeError extends Error {
   constructor(message: string) {
