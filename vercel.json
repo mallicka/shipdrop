@@ -1,5 +1,6 @@
 {
   "version": 2,
+  "buildCommand": "echo 'No build step: Vercel serves api/index.ts'",
   "rewrites": [
     {
       "source": "/(.*)",
