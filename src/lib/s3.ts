@@ -17,6 +17,7 @@ import type {
   ListVersionsResult,
   NormalizedFile,
   RenameResult,
+  SiteEnvResult,
   SiteMetadata,
   SitePreview,
   SiteVersion,
@@ -56,6 +57,129 @@ export class SiteConflictError extends Error {
 
 export function generateUniqueSlugSuffix(): string {
   return crypto.randomUUID().replace(/-/g, '').slice(0, 7);
+}
+
+const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const MAX_ENV_VARS = 100;
+const MAX_ENV_JSON_BYTES = 64 * 1024;
+
+/**
+ * Validate and normalize per-site environment variables.
+ * Rejects invalid keys, enforces limits, strips carriage returns and sorts keys.
+ */
+export function validateAndNormalizeEnvVars(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('envVars must be a JSON object');
+  }
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > MAX_ENV_VARS) {
+    throw new Error(`Too many environment variables. Maximum is ${MAX_ENV_VARS}.`);
+  }
+  const normalized: Record<string, string> = {};
+  for (const [rawKey, rawValue] of entries) {
+    const key = rawKey.trim();
+    if (!ENV_KEY_PATTERN.test(key)) {
+      throw new Error(
+        `Invalid environment variable key "${rawKey}". Use letters, numbers, and underscores, starting with a letter or underscore.`
+      );
+    }
+    let value: string;
+    if (rawValue === null || rawValue === undefined) value = '';
+    else if (typeof rawValue === 'string') value = rawValue;
+    else if (typeof rawValue === 'number' || typeof rawValue === 'boolean') value = String(rawValue);
+    else {
+      throw new Error(`Environment variable "${key}" must be a string`);
+    }
+    normalized[key] = value.replace(/\r/g, '');
+  }
+  const sorted: Record<string, string> = {};
+  for (const key of Object.keys(normalized).sort()) sorted[key] = normalized[key];
+  if (new TextEncoder().encode(JSON.stringify(sorted)).byteLength > MAX_ENV_JSON_BYTES) {
+    throw new Error('Environment variables are too large. Maximum total size is 64 KB.');
+  }
+  return sorted;
+}
+
+export async function getSiteEnvVars(
+  config: StorageConfig,
+  slug: string
+): Promise<SiteEnvResult> {
+  const client = createS3Client(config);
+  try {
+    const existing = await readSiteManifest(client, config.bucket, slug);
+    let envVars: Record<string, string> = {};
+    if (
+      existing?.envVars &&
+      typeof existing.envVars === 'object' &&
+      !Array.isArray(existing.envVars)
+    ) {
+      try {
+        envVars = validateAndNormalizeEnvVars(existing.envVars);
+      } catch {
+        envVars = {};
+      }
+    }
+    const envKeys = Object.keys(envVars).sort();
+    return {
+      ok: true,
+      slug,
+      envVars,
+      envKeys,
+      count: envKeys.length,
+      updatedAt:
+        typeof existing?.updatedAt === 'string' ? existing.updatedAt : undefined,
+    };
+  } finally {
+    client.destroy();
+  }
+}
+
+export async function setSiteEnvVars(
+  config: StorageConfig,
+  slug: string,
+  rawEnvVars: unknown
+): Promise<SiteEnvResult> {
+  const envVars = validateAndNormalizeEnvVars(rawEnvVars);
+  const envKeys = Object.keys(envVars).sort();
+  const now = new Date().toISOString();
+  const client = createS3Client(config);
+  const bucket = config.bucket;
+  try {
+    const existing = await readSiteManifest(client, bucket, slug);
+    const manifest: SiteMetadata = {
+      slug,
+      createdAt:
+        typeof existing?.createdAt === 'string' && existing.createdAt
+          ? existing.createdAt
+          : now,
+      updatedAt: now,
+      fileCount: typeof existing?.fileCount === 'number' ? existing.fileCount : 0,
+      envKeys,
+      envVars,
+      totalBytes: typeof existing?.totalBytes === 'number' ? existing.totalBytes : 0,
+      publicUrl:
+        typeof existing?.publicUrl === 'string' && existing.publicUrl
+          ? existing.publicUrl
+          : computePublicUrl(config, slug),
+    };
+    if (typeof existing?.spa === 'boolean') manifest.spa = existing.spa;
+    if (typeof existing?.activeVersion === 'string') manifest.activeVersion = existing.activeVersion;
+    if (typeof existing?.versionCount === 'number') manifest.versionCount = existing.versionCount;
+    if (Array.isArray(existing?.versions)) manifest.versions = existing.versions;
+    const github = normalizeGithubLink(existing?.github);
+    if (github) manifest.github = github;
+    await writeManifest(client, bucket, slug, manifest);
+    return {
+      ok: true,
+      slug,
+      envVars,
+      envKeys,
+      count: envKeys.length,
+      updatedAt: now,
+    };
+  } finally {
+    client.destroy();
+  }
 }
 
 export class VersionNotFoundError extends Error {
@@ -668,9 +792,7 @@ export async function deploySite(
   const client = createS3Client(config);
   const bucket = config.bucket;
   let slug = input.slug;
-  const env = input.env ?? {};
   const createdAt = new Date().toISOString();
-  const envKeys = Object.keys(env);
 
   try {
     if (input.mode === 'create') {
@@ -686,12 +808,23 @@ export async function deploySite(
     }
 
     const existing = await readSiteManifest(client, bucket, slug);
+    const existingEnvVars: Record<string, string> =
+      existing?.envVars &&
+      typeof existing.envVars === 'object' &&
+      !Array.isArray(existing.envVars)
+        ? (existing.envVars as Record<string, string>)
+        : {};
+    const mergedEnv: Record<string, string> = {
+      ...existingEnvVars,
+      ...(input.env ?? {}),
+    };
+    const envKeys = Object.keys(mergedEnv).sort();
     const existingVersions = normalizeVersionList(existing?.versions);
     const nextNumber =
       existingVersions.reduce((max, v) => Math.max(max, v.number), 0) + 1;
     const versionId = `v${nextNumber}`;
     const publicUrl = computePublicUrl(config, slug);
-    const fileMap = buildFileMap(input.files, env);
+    const fileMap = buildFileMap(input.files, mergedEnv);
     let totalBytes = 0;
     for (const data of fileMap.values()) totalBytes += data.byteLength;
 
@@ -735,6 +868,7 @@ export async function deploySite(
       updatedAt: createdAt,
       fileCount: fileMap.size,
       envKeys,
+      envVars: mergedEnv,
       totalBytes,
       publicUrl,
       activeVersion: versionId,
@@ -842,7 +976,9 @@ export async function listSites(config: StorageConfig): Promise<SiteMetadata[]> 
                   : Math.max(0, info.count - 1),
               envKeys: Array.isArray(parsed.envKeys)
                 ? parsed.envKeys.map(String)
-                : [],
+                : parsed.envVars && typeof parsed.envVars === 'object' && !Array.isArray(parsed.envVars)
+                  ? Object.keys(parsed.envVars as Record<string, unknown>).sort()
+                  : [],
               totalBytes:
                 typeof parsed.totalBytes === 'number'
                   ? parsed.totalBytes
@@ -1038,6 +1174,16 @@ export async function renameSite(
               publicUrl,
               updatedAt,
             };
+            if (
+              manifest.envVars &&
+              typeof manifest.envVars === 'object' &&
+              !Array.isArray(manifest.envVars)
+            ) {
+              updated.envVars = manifest.envVars;
+              updated.envKeys = Object.keys(
+                manifest.envVars as Record<string, unknown>
+              ).sort();
+            }
             if (versions) updated.versions = versions;
             bodyBytes = encoder.encode(JSON.stringify(updated, null, 2));
           }
@@ -1259,7 +1405,15 @@ export async function activateSiteVersion(
           : target.createdAt,
       updatedAt,
       fileCount: target.fileCount,
-      envKeys: target.envKeys,
+      envKeys:
+        Array.isArray(existingManifest?.envKeys) && existingManifest!.envKeys!.length > 0
+          ? existingManifest!.envKeys!.map(String)
+          : target.envKeys,
+      ...(existingManifest?.envVars &&
+      typeof existingManifest.envVars === 'object' &&
+      !Array.isArray(existingManifest.envVars)
+        ? { envVars: existingManifest.envVars }
+        : {}),
       totalBytes: target.totalBytes,
       publicUrl,
       activeVersion: versionId,
@@ -1320,6 +1474,11 @@ export async function deleteSiteVersion(
         fileCount:
           typeof manifest.fileCount === 'number' ? manifest.fileCount : 0,
         envKeys: Array.isArray(manifest.envKeys) ? manifest.envKeys.map(String) : [],
+        ...(manifest.envVars &&
+        typeof manifest.envVars === 'object' &&
+        !Array.isArray(manifest.envVars)
+          ? { envVars: manifest.envVars }
+          : {}),
         totalBytes:
           typeof manifest.totalBytes === 'number' ? manifest.totalBytes : 0,
         publicUrl:
@@ -1489,12 +1648,24 @@ export async function registerGitHubSite(
       })
     );
 
+    const existingManifest = await readSiteManifest(client, bucket, slug);
+    const preservedEnvVars =
+      existingManifest?.envVars &&
+      typeof existingManifest.envVars === 'object' &&
+      !Array.isArray(existingManifest.envVars)
+        ? existingManifest.envVars
+        : undefined;
     const manifest: SiteMetadata = {
       slug,
       createdAt,
       updatedAt: createdAt,
       fileCount: 1,
-      envKeys: [],
+      envKeys: preservedEnvVars
+        ? Object.keys(preservedEnvVars).sort()
+        : Array.isArray(existingManifest?.envKeys)
+          ? existingManifest!.envKeys!.map(String)
+          : [],
+      ...(preservedEnvVars ? { envVars: preservedEnvVars } : {}),
       totalBytes: placeholderBytes.byteLength,
       publicUrl,
       github: input.github,

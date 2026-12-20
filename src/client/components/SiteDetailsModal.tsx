@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { Folder, SiteMeta, StorageConfigPayload } from '../db';
 import { DeployPanel, type DeployResultView } from './DeployPanel';
+import { EnvVarsTab, type EnvVarsGithubLink } from './EnvVarsTab';
 import { GitHubTab } from './GitHubTab';
 
 interface SiteLike {
@@ -12,6 +13,7 @@ interface SiteLike {
   publicUrl: string;
   activeVersion?: string;
   versionCount?: number;
+  github?: EnvVarsGithubLink;
 }
 
 interface VersionItem {
@@ -53,7 +55,7 @@ interface SiteDetailsModalProps {
   toast: (message: string) => void;
 }
 
-type TabId = 'overview' | 'versions' | 'previews' | 'github';
+type TabId = 'overview' | 'versions' | 'previews' | 'env' | 'github';
 
 function formatBytes(bytes: number): string {
   const n = Number(bytes) || 0;
@@ -81,6 +83,7 @@ export function SiteDetailsModal({
   toast,
 }: SiteDetailsModalProps) {
   const [tab, setTab] = useState<TabId>('overview');
+  const [envCount, setEnvCount] = useState(site.envKeys?.length ?? 0);
   const [slug, setSlug] = useState(site.slug);
   const [renameInput, setRenameInput] = useState(site.slug);
   const [renameError, setRenameError] = useState('');
@@ -104,7 +107,8 @@ export function SiteDetailsModal({
   useEffect(() => {
     setSlug(site.slug);
     setRenameInput(site.slug);
-  }, [site.slug]);
+    setEnvCount(site.envKeys?.length ?? 0);
+  }, [site.slug, site.envKeys]);
 
   const setMsg = (message: string, kind: 'ok' | 'err' | 'info' | '') => {
     setStatus(message);
@@ -357,6 +361,7 @@ export function SiteDetailsModal({
               ['overview', 'Overview'],
               ['versions', 'Versions'],
               ['previews', 'Previews'],
+              ['env', 'Env Vars'],
               ['github', 'GitHub & Build Logs'],
             ] as Array<[TabId, string]>
           ).map(([id, label]) => (
@@ -372,6 +377,11 @@ export function SiteDetailsModal({
               }}
             >
               {label}
+              {id === 'env' && envCount > 0 ? (
+                <span className="env-count-badge" aria-label={`${envCount} env vars`}>
+                  {envCount}
+                </span>
+              ) : null}
             </button>
           ))}
         </div>
@@ -653,6 +663,17 @@ export function SiteDetailsModal({
               })}
             </div>
           </div>
+        )}
+
+        {tab === 'env' && (
+          <EnvVarsTab
+            slug={slug}
+            config={config}
+            github={site.github}
+            meta={meta}
+            onCountChange={setEnvCount}
+            toast={toast}
+          />
         )}
 
         {tab === 'github' && (

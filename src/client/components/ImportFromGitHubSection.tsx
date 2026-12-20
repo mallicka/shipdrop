@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
 } from 'react';
 import type { SiteMeta, StorageConfigPayload } from '../db';
+import { SecretsSyncBanner, type SecretsResult } from './SecretsSyncBanner';
 import { WorkflowFallbackCard } from './WorkflowFallbackCard';
 
 interface GitHubSiteLink {
@@ -93,6 +94,7 @@ interface ImportResult {
   owner?: string;
   repo?: string;
   github?: GitHubSiteLink;
+  secretsResult?: SecretsResult;
   code?: string;
   error?: string;
   existingSlug?: string;
@@ -243,6 +245,7 @@ export function ImportFromGitHubSection({
   const [error, setError] = useState('');
   const [importResult, setImportResult] = useState<ImportResult | null>(null);
   const [manualFallback, setManualFallback] = useState<ManualFallbackState | null>(null);
+  const [fallbackSecrets, setFallbackSecrets] = useState<SecretsResult | null>(null);
 
   const baseId = useId();
   const triggerId = `${baseId}-trigger`;
@@ -469,6 +472,7 @@ export function ImportFromGitHubSection({
     setError('');
     setImportResult(null);
     setManualFallback(null);
+    setFallbackSecrets(null);
     setDetectError('');
     setSlugCheck({ status: 'idle' });
     setBranch(repo.defaultBranch || 'main');
@@ -514,6 +518,7 @@ export function ImportFromGitHubSection({
       setOpen(false);
       setTestResult(null);
       setImportResult(null);
+      setFallbackSecrets(null);
       toast('GitHub disconnected');
     } finally {
       setDisconnecting(false);
@@ -553,6 +558,7 @@ export function ImportFromGitHubSection({
     setError('');
     setImportResult(null);
     setManualFallback(null);
+    setFallbackSecrets(null);
     setServerExistingSlug('');
     try {
       const res = await fetch('/api/github/import', {
@@ -632,6 +638,7 @@ export function ImportFromGitHubSection({
               oneClickAddUrl: data.oneClickAddUrl,
               reason: data.workflowReason || message,
             });
+            setFallbackSecrets(data.secretsResult ?? null);
             setError(message);
           } else {
             setError(message);
@@ -1241,21 +1248,24 @@ export function ImportFromGitHubSection({
           )}
 
           {manualFallback && (
-            <WorkflowFallbackCard
-              owner={manualFallback.owner}
-              repo={manualFallback.repo}
-              branch={manualFallback.branch}
-              workflowYaml={manualFallback.workflowYaml}
-              oneClickAddUrl={manualFallback.oneClickAddUrl}
-              reason={manualFallback.reason}
-              onVerified={(result) => {
-                toast(
-                  result.dispatched
-                    ? `Workflow verified and deployed on ${manualFallback.branch}`
-                    : 'Workflow found on GitHub'
-                );
-              }}
-            />
+            <>
+              <WorkflowFallbackCard
+                owner={manualFallback.owner}
+                repo={manualFallback.repo}
+                branch={manualFallback.branch}
+                workflowYaml={manualFallback.workflowYaml}
+                oneClickAddUrl={manualFallback.oneClickAddUrl}
+                reason={manualFallback.reason}
+                onVerified={(result) => {
+                  toast(
+                    result.dispatched
+                      ? `Workflow verified and deployed on ${manualFallback.branch}`
+                      : 'Workflow found on GitHub'
+                  );
+                }}
+              />
+              <SecretsSyncBanner secretsResult={fallbackSecrets} className="mt-3" />
+            </>
           )}
 
           {importResult && (
@@ -1314,6 +1324,10 @@ export function ImportFromGitHubSection({
                   </div>
                 )}
               </div>
+              <SecretsSyncBanner
+                secretsResult={importResult.secretsResult}
+                className="mt-3"
+              />
               {importResult.needsManualWorkflow && importResult.workflowYaml ? (
                 <WorkflowFallbackCard
                   owner={importResult.owner || selectedRepo?.owner || ''}

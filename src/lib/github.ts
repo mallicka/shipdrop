@@ -1,4 +1,6 @@
 import { unzipSync } from 'fflate';
+import { encryptGitHubSecret } from './sealed-box.js';
+import type { StorageConfig } from './types.js';
 
 export type FetchLike = (
   input: string | URL | Request,
@@ -364,6 +366,7 @@ export interface WorkflowOptions {
   outputDir: string;
   enablePreviews: boolean;
   shipdropUrl?: string;
+  envVarKeys?: string[];
 }
 
 export interface RequiredSecret {
@@ -391,6 +394,13 @@ export function generateShipDropWorkflow(opts: WorkflowOptions): GeneratedWorkfl
   const shipdropUrl = (opts.shipdropUrl || 'https://shipdrop.cliniqx.ai').replace(/\/+$/, '');
   const needsBun = /\bbun\b/.test(installCommand) || /\bbun\b/.test(buildCommand);
   const nodeVersion = needsBun ? '22' : '22';
+  const envVarKeys = Array.from(
+    new Set(
+      (opts.envVarKeys ?? [])
+        .map((key) => String(key).trim())
+        .filter((key) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
+    )
+  ).sort();
 
   const lines: string[] = [];
   lines.push('name: ShipDrop Deploy');
@@ -425,6 +435,12 @@ export function generateShipDropWorkflow(opts: WorkflowOptions): GeneratedWorkfl
   }
   if (buildCommand.trim()) {
     lines.push('      - name: Build');
+    if (envVarKeys.length > 0) {
+      lines.push('        env:');
+      for (const key of envVarKeys) {
+        lines.push(`          ${key}: \${{ vars.${key} }}`);
+      }
+    }
     lines.push(`        run: ${yamlQuote(buildCommand)}`);
   }
   lines.push('      - name: Configure AWS credentials');
@@ -440,7 +456,7 @@ export function generateShipDropWorkflow(opts: WorkflowOptions): GeneratedWorkfl
   lines.push('          SHIPDROP_S3_BUCKET: ${{ secrets.SHIPDROP_S3_BUCKET }}');
   lines.push('        run: |');
   lines.push(`          aws s3 sync ${yamlQuote(outputDir)} "s3://$SHIPDROP_S3_BUCKET/sites/${slug}/versions/v-\${{ github.run_number }}-\${{ github.sha }}/" --endpoint-url "$SHIPDROP_S3_ENDPOINT"`);
-  lines.push(`          aws s3 sync ${yamlQuote(outputDir)} "s3://$SHIPDROP_S3_BUCKET/sites/${slug}/" --delete --exclude "versions/*" --exclude "previews/*" --endpoint-url "$SHIPDROP_S3_ENDPOINT"`);
+  lines.push(`          aws s3 sync ${yamlQuote(outputDir)} "s3://$SHIPDROP_S3_BUCKET/sites/${slug}/" --delete --exclude "versions/*" --exclude "previews/*" --exclude "_shipdrop.json" --endpoint-url "$SHIPDROP_S3_ENDPOINT"`);
   if (enablePreviews) {
     lines.push('      - name: Deploy preview');
     lines.push("        if: github.event_name == 'pull_request'");
@@ -949,6 +965,246 @@ export async function dispatchGithubWorkflow(input: {
     throw new Error(`GitHub workflow dispatch failed: ${await readError(res)}`);
   }
   return { ok: true, ref, workflow };
+}
+
+export type SyncGitHubVariablesResult =
+  | { ok: true; synced: string[]; created: string[]; updated: string[] }
+  | {
+      ok: false;
+      needsManualSync: true;
+      reason: string;
+      githubVariablesUrl: string;
+    };
+
+/**
+ * Sync environment variables to GitHub Actions Repository Variables.
+ * Creates missing variables and updates existing ones via the REST API.
+ */
+export async function syncGitHubRepoVariables(
+  token: string,
+  owner: string,
+  repo: string,
+  envVars: Record<string, string>,
+  fetchImpl: FetchLike = fetch as unknown as FetchLike
+): Promise<SyncGitHubVariablesResult> {
+  const githubVariablesUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/settings/variables/actions`;
+  const repoBase = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/variables`;
+  const manual = (reason: string): SyncGitHubVariablesResult => ({
+    ok: false,
+    needsManualSync: true,
+    reason,
+    githubVariablesUrl,
+  });
+
+  const existing = new Set<string>();
+  let page = 1;
+  for (;;) {
+    const listRes = await fetchImpl(`${repoBase}?per_page=100&page=${page}`, {
+      headers: ghHeaders(token),
+    });
+    if (!listRes.ok) {
+      const detail = await readError(listRes);
+      if (listRes.status === 403 || isWorkflowPermissionError(`HTTP ${listRes.status}: ${detail}`)) {
+        return manual(detail);
+      }
+      throw new GithubApiError(`GitHub variables list failed: ${detail}`, listRes.status);
+    }
+    let data: { total_count?: number; variables?: Array<{ name?: string }> } = {};
+    try {
+      data = (await listRes.json()) as typeof data;
+    } catch {
+      data = {};
+    }
+    const variables = Array.isArray(data.variables) ? data.variables : [];
+    for (const variable of variables) {
+      if (typeof variable.name === 'string') existing.add(variable.name);
+    }
+    const total = typeof data.total_count === 'number' ? data.total_count : variables.length;
+    if (variables.length === 0 || existingCountTotal(existing, total) || variables.length < 100) break;
+    page += 1;
+  }
+
+  const created: string[] = [];
+  const updated: string[] = [];
+  for (const name of Object.keys(envVars).sort()) {
+    const value = String(envVars[name]);
+    const isUpdate = existing.has(name);
+    const res = isUpdate
+      ? await fetchImpl(`${repoBase}/${encodeURIComponent(name)}`, {
+          method: 'PATCH',
+          headers: ghHeaders(token, { 'content-type': 'application/json' }),
+          body: JSON.stringify({ name, value }),
+        })
+      : await fetchImpl(repoBase, {
+          method: 'POST',
+          headers: ghHeaders(token, { 'content-type': 'application/json' }),
+          body: JSON.stringify({ name, value }),
+        });
+    if (!res.ok) {
+      const detail = await readError(res);
+      if (res.status === 403 || isWorkflowPermissionError(`HTTP ${res.status}: ${detail}`)) {
+        return manual(detail);
+      }
+      throw new GithubApiError(
+        `GitHub variable ${isUpdate ? 'update' : 'create'} failed for ${name}: ${detail}`,
+        res.status
+      );
+    }
+    if (isUpdate) updated.push(name);
+    else created.push(name);
+  }
+
+  return { ok: true, synced: [...created, ...updated].sort(), created, updated };
+}
+
+function existingCountTotal(existing: Set<string>, total: number): boolean {
+  return existing.size >= total;
+}
+
+export function buildStorageSecretsMap(
+  config: StorageConfig
+): Record<string, string> {
+  const secrets: Record<string, string> = {};
+  const endpoint =
+    (config.endpoint ?? '').trim() ||
+    `https://s3.${(config.region ?? '').trim() || 'us-east-1'}.amazonaws.com`;
+  if (endpoint) secrets.SHIPDROP_S3_ENDPOINT = endpoint;
+  const bucket = (config.bucket ?? '').trim();
+  if (bucket) secrets.SHIPDROP_S3_BUCKET = bucket;
+  const region = (config.region ?? '').trim() || 'auto';
+  if (region) secrets.SHIPDROP_S3_REGION = region;
+  const accessKeyId = (config.accessKeyId ?? '').trim();
+  if (accessKeyId) secrets.SHIPDROP_S3_ACCESS_KEY_ID = accessKeyId;
+  const secretAccessKey = (config.secretAccessKey ?? '').trim();
+  if (secretAccessKey) secrets.SHIPDROP_S3_SECRET_ACCESS_KEY = secretAccessKey;
+  return secrets;
+}
+
+export interface SyncRepoSecretsResult {
+  ok: boolean;
+  synced: string[];
+  failed: Array<{ name: string; reason: string }>;
+  needsManualSecrets?: boolean;
+  reason?: string;
+  githubSecretsUrl: string;
+  requiredSecretNames: string[];
+}
+
+/**
+ * Encrypt and sync secrets to GitHub Actions Repository Secrets using the
+ * repository's public key (libsodium sealed box). Never returns secret values.
+ */
+export async function syncRepoSecrets(
+  token: string,
+  owner: string,
+  repo: string,
+  secrets: Record<string, string>,
+  fetchImpl: FetchLike = fetch as unknown as FetchLike
+): Promise<SyncRepoSecretsResult> {
+  const githubSecretsUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/settings/secrets/actions`;
+  const repoBase = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/secrets`;
+  const requiredSecretNames = Object.keys(secrets);
+  const entries = requiredSecretNames
+    .map((name): [string, string] => [name, String(secrets[name] ?? '')])
+    .filter(([, value]) => value.length > 0);
+  const failed: Array<{ name: string; reason: string }> = [];
+  const synced: string[] = [];
+
+  const keyRes = await fetchImpl(`${repoBase}/public-key`, {
+    headers: ghHeaders(token),
+  });
+  if (!keyRes.ok) {
+    const detail = await readError(keyRes);
+    if (
+      keyRes.status === 403 ||
+      isWorkflowPermissionError(`HTTP ${keyRes.status}: ${detail}`)
+    ) {
+      return {
+        ok: false,
+        synced: [],
+        failed: [],
+        needsManualSecrets: true,
+        reason: detail,
+        githubSecretsUrl,
+        requiredSecretNames,
+      };
+    }
+    return {
+      ok: false,
+      synced: [],
+      failed: entries.map(([name]) => ({ name, reason: detail })),
+      reason: detail,
+      githubSecretsUrl,
+      requiredSecretNames,
+    };
+  }
+
+  let keyId = '';
+  let publicKey = '';
+  try {
+    const keyData = (await keyRes.json()) as { key_id?: string; key?: string };
+    keyId = typeof keyData.key_id === 'string' ? keyData.key_id : '';
+    publicKey = typeof keyData.key === 'string' ? keyData.key : '';
+  } catch {
+    keyId = '';
+    publicKey = '';
+  }
+  if (!keyId || !publicKey) {
+    const reason = 'GitHub did not return a valid Actions public key';
+    return {
+      ok: false,
+      synced: [],
+      failed: entries.map(([name]) => ({ name, reason })),
+      reason,
+      githubSecretsUrl,
+      requiredSecretNames,
+    };
+  }
+
+  let needsManualSecrets = false;
+  let manualReason: string | undefined;
+  for (const [name, value] of entries) {
+    let encryptedValue: string;
+    try {
+      encryptedValue = encryptGitHubSecret(value, publicKey);
+    } catch (error) {
+      failed.push({
+        name,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    }
+    const res = await fetchImpl(`${repoBase}/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      headers: ghHeaders(token, { 'content-type': 'application/json' }),
+      body: JSON.stringify({ encrypted_value: encryptedValue, key_id: keyId }),
+    });
+    if (res.status === 201 || res.status === 204 || res.ok) {
+      synced.push(name);
+      continue;
+    }
+    const detail = await readError(res);
+    failed.push({ name, reason: detail });
+    if (
+      res.status === 403 ||
+      isWorkflowPermissionError(`HTTP ${res.status}: ${detail}`)
+    ) {
+      needsManualSecrets = true;
+      manualReason = detail;
+    }
+  }
+
+  return {
+    ok: failed.length === 0 && !needsManualSecrets,
+    synced,
+    failed,
+    needsManualSecrets,
+    ...(manualReason || failed.length > 0
+      ? { reason: manualReason ?? failed[0]?.reason }
+      : {}),
+    githubSecretsUrl,
+    requiredSecretNames,
+  };
 }
 
 export interface GithubWorkflowRun {

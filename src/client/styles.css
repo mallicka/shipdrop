@@ -203,6 +203,13 @@ textarea { resize: vertical; min-height: 84px; font-family: ui-monospace, SFMono
 }
 .tab:hover { color: var(--text); }
 .tab.active { color: var(--cyan); border-bottom-color: var(--cyan); }
+.env-count-badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  margin-left: 6px; min-width: 17px; padding: 1px 5px; border-radius: 999px;
+  font-size: 10px; font-weight: 700; line-height: 1.4;
+  background: rgba(34, 211, 238, 0.16); color: var(--cyan);
+  border: 1px solid rgba(34, 211, 238, 0.35);
+}
 
 .list-rows { display: flex; flex-direction: column; gap: 8px; }
 .list-row {

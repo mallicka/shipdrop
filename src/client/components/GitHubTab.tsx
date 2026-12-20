@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { db, type SiteMeta, type StorageConfigPayload } from '../db';
+import { SecretsSyncBanner, type SecretsResult } from './SecretsSyncBanner';
 import { WorkflowFallbackCard } from './WorkflowFallbackCard';
 
 interface GitHubTabProps {
@@ -90,7 +91,7 @@ async function readJson<T>(res: Response): Promise<T> {
   return data;
 }
 
-export function GitHubTab({ slug, meta, updateMeta, toast }: GitHubTabProps) {
+export function GitHubTab({ slug, meta, config, updateMeta, toast }: GitHubTabProps) {
   const [status, setStatus] = useState<GithubStatus>({
     configured: false,
     connected: false,
@@ -121,6 +122,7 @@ export function GitHubTab({ slug, meta, updateMeta, toast }: GitHubTabProps) {
   const [runLogs, setRunLogs] = useState<RunLogs | null>(null);
   const [statusMessage, setStatusMessage] = useState('');
   const [statusKind, setStatusKind] = useState<'ok' | 'err' | 'info' | ''>('');
+  const [secretsResult, setSecretsResult] = useState<SecretsResult | null>(null);
   const [busy, setBusy] = useState('');
 
   const repoParts = selectedRepo.includes('/') ? selectedRepo.split('/') : null;
@@ -279,6 +281,7 @@ export function GitHubTab({ slug, meta, updateMeta, toast }: GitHubTabProps) {
             outputDir,
             enablePreviews,
             shipdropUrl: window.location.origin,
+            ...(config ? { config } : {}),
           }),
         }
       );
@@ -293,6 +296,7 @@ export function GitHubTab({ slug, meta, updateMeta, toast }: GitHubTabProps) {
         workflowPath?: string;
         workflowYaml?: string;
         oneClickAddUrl?: string;
+        secretsResult?: SecretsResult;
       };
       if (!res.ok || data.ok === false) {
         const message = data.error || `Request failed (HTTP ${res.status})`;
@@ -325,6 +329,7 @@ export function GitHubTab({ slug, meta, updateMeta, toast }: GitHubTabProps) {
               workflowYaml = '';
             }
           }
+          setSecretsResult(data.secretsResult ?? null);
           setManualWorkflow({
             owner,
             repo,
@@ -341,11 +346,54 @@ export function GitHubTab({ slug, meta, updateMeta, toast }: GitHubTabProps) {
         }
         throw new Error(message);
       }
+      setSecretsResult(data.secretsResult ?? null);
       setMsg(
         `${data.updated ? 'Updated' : 'Committed'} ${data.path} on ${data.branch || branch || 'main'}.`,
         'ok'
       );
       toast('Workflow committed');
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function syncS3Secrets() {
+    if (!owner || !repo) {
+      setMsg('Select a GitHub repository first.', 'err');
+      return;
+    }
+    if (!config) {
+      setMsg('Select a storage profile first.', 'err');
+      return;
+    }
+    setBusy('secrets');
+    setSecretsResult(null);
+    try {
+      const res = await fetch(
+        `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/sync-secrets`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ config }),
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        secretsResult?: SecretsResult;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || `Sync failed (HTTP ${res.status})`);
+      const result = data.secretsResult ?? null;
+      setSecretsResult(result);
+      if (result?.needsManualSecrets) {
+        setMsg('GitHub requires manual setup for the S3 secrets. See the prompt below.', 'info');
+      } else if (result?.ok) {
+        setMsg(`Synced ${result.synced.length} S3 secret(s) to GitHub Actions.`, 'ok');
+        toast('S3 secrets synced');
+      } else if (result?.failed?.length) {
+        setMsg(`Synced ${result.synced.length} secret(s); ${result.failed.length} failed.`, 'info');
+      }
     } catch (err) {
       setMsg(err instanceof Error ? err.message : String(err), 'err');
     } finally {
@@ -596,7 +644,17 @@ export function GitHubTab({ slug, meta, updateMeta, toast }: GitHubTabProps) {
         >
           {busy === 'dispatch' ? 'Dispatching…' : 'Deploy Now'}
         </button>
+        <button
+          className="btn"
+          type="button"
+          disabled={!status.connected || !owner || !repo || !config || busy === 'secrets'}
+          onClick={() => void syncS3Secrets()}
+        >
+          {busy === 'secrets' ? 'Syncing secrets…' : 'Sync S3 Secrets to GitHub'}
+        </button>
       </div>
+
+      <SecretsSyncBanner secretsResult={secretsResult} className="mt-4" />
 
       {manualWorkflow && (
         <WorkflowFallbackCard

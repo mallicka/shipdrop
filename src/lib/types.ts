@@ -52,6 +52,7 @@ export interface SiteMetadata {
   createdAt: string;
   fileCount: number;
   envKeys: string[];
+  envVars?: Record<string, string>;
   totalBytes: number;
   publicUrl: string;
   updatedAt?: string;
@@ -60,6 +61,15 @@ export interface SiteMetadata {
   versionCount?: number;
   versions?: SiteVersion[];
   github?: GitHubSiteLink;
+}
+
+export interface SiteEnvResult {
+  ok: true;
+  slug: string;
+  envVars: Record<string, string>;
+  envKeys: string[];
+  count: number;
+  updatedAt?: string;
 }
 
 export interface DeployResult {

@@ -73,6 +73,35 @@ export function rewriteHtmlForSitePrefix(html: string, slug: string): string {
   return rewriteHtmlForPrefix(html, `/sites/${slug}/`);
 }
 
+/**
+ * Inject the site's runtime environment variables into an HTML document as
+ * `window.__SHIPDROP_ENV__`. Replaces any previous injection and inserts the
+ * script right after the opening `<head>` tag so it runs before app scripts.
+ */
+export function injectRuntimeEnv(
+  html: string,
+  envVars: Record<string, string>
+): string {
+  if (!envVars || Object.keys(envVars).length === 0) return html;
+  const safeJson = JSON.stringify(envVars)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+  const snippet = `<script data-shipdrop-env="1">window.__SHIPDROP_ENV__=Object.freeze(${safeJson});</script>`;
+  const stripped = html.replace(
+    /<script\b[^>]*\bdata-shipdrop-env\s*=\s*["']?1["']?[^>]*>[\s\S]*?<\/script>/gi,
+    ''
+  );
+  const headOpen = /<head\b[^>]*>/i.exec(stripped);
+  if (headOpen && headOpen.index !== undefined) {
+    const insertAt = headOpen.index + headOpen[0].length;
+    return stripped.slice(0, insertAt) + snippet + stripped.slice(insertAt);
+  }
+  return snippet + stripped;
+}
+
 interface ResolvedTarget {
   storePrefix: string;
   urlPrefix: string;
@@ -120,6 +149,11 @@ export async function handleSiteProxy(
   }
   if (decodedRest.split('/').some((segment) => segment === '..')) {
     return textResponse('Invalid site path', 400);
+  }
+
+  // Never expose the site manifest or an env manifest through the public proxy.
+  if (/_shipdrop(?:\.env)?\.json/i.test(url.pathname) || /_shipdrop(?:\.env)?\.json/i.test(decodedRest)) {
+    return textResponse('Not Found', 404);
   }
 
   const baseRaw = env.SHIPDROP_PUBLIC_BASE_URL?.trim();
@@ -202,10 +236,45 @@ export async function handleSiteProxy(
   const upstreamMethod = method === 'HEAD' ? 'HEAD' : 'GET';
   const htmlPrefix = `${target.urlPrefix}/`;
 
+  const loadSiteEnvVars = async (): Promise<Record<string, string>> => {
+    try {
+      const manifestRes = await fetchImpl(`${base}/sites/${slug}/_shipdrop.json`);
+      if (manifestRes.status === 200) {
+        const manifest = (await manifestRes.json()) as { envVars?: unknown };
+        if (
+          manifest &&
+          manifest.envVars &&
+          typeof manifest.envVars === 'object' &&
+          !Array.isArray(manifest.envVars)
+        ) {
+          return manifest.envVars as Record<string, string>;
+        }
+      }
+    } catch {
+      // Missing or invalid manifests fall back to empty env.
+    }
+    return {};
+  };
+
+  // Start loading the manifest early for HTML requests so it stays a best-effort
+  // lookup and HTML still renders even when the manifest is missing.
+  const mightBeHtml = !hasStaticExtension || /\.html?$/i.test(targetSubpath);
+  const prefetchedEnv: Promise<Record<string, string>> | null =
+    upstreamMethod !== 'HEAD' && mightBeHtml ? loadSiteEnvVars() : null;
+
   const proxyHtml = async (upstream: Response): Promise<Response> => {
     const text = upstreamMethod === 'HEAD' ? '' : await upstream.text();
-    const body =
-      upstreamMethod === 'HEAD' ? null : rewriteHtmlForPrefix(text, htmlPrefix);
+    if (upstreamMethod === 'HEAD') {
+      return new Response(null, {
+        status: 200,
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': HTML_CACHE_CONTROL,
+        },
+      });
+    }
+    const siteEnvVars = await (prefetchedEnv ?? loadSiteEnvVars());
+    const body = injectRuntimeEnv(rewriteHtmlForPrefix(text, htmlPrefix), siteEnvVars);
     return new Response(body, {
       status: 200,
       headers: {

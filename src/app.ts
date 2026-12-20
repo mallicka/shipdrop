@@ -9,22 +9,26 @@ import {
   deployPreview,
   deploySite,
   formatStorageError,
+  getSiteEnvVars,
   listPreviews,
   listSiteVersions,
   listSites,
   PreviewNotFoundError,
   registerGitHubSite,
   renameSite,
+  setSiteEnvVars,
   SiteConflictError,
   SiteNotFoundError,
   StorageConfigError,
   testConnection,
+  validateAndNormalizeEnvVars,
   validateStorageConfig,
   VersionActiveError,
   VersionNotFoundError,
 } from './lib/s3.js';
 import {
   buildGitHubNewWorkflowUrl,
+  buildStorageSecretsMap,
   checkWorkflowExists,
   commitWorkflowFile,
   detectGithubRepo,
@@ -38,8 +42,11 @@ import {
   listGithubWorkflowRuns,
   readGithubSession,
   sealGithubSession,
+  syncGitHubRepoVariables,
+  syncRepoSecrets,
   testGithubConnection,
   type GithubSessionPayload,
+  type SyncRepoSecretsResult,
 } from './lib/github.js';
 import {
   buildLlmsTxt,
@@ -141,6 +148,50 @@ function parseStorageConfig(raw: unknown): StorageConfig {
     publicBaseUrl:
       typeof c.publicBaseUrl === 'string' ? c.publicBaseUrl : undefined,
   };
+}
+
+async function syncStorageSecretsBestEffort(
+  accessToken: string,
+  owner: string,
+  repo: string,
+  config: StorageConfig
+): Promise<SyncRepoSecretsResult> {
+  try {
+    return await syncRepoSecrets(
+      accessToken,
+      owner,
+      repo,
+      buildStorageSecretsMap(config)
+    );
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      synced: [],
+      failed: [],
+      reason,
+      githubSecretsUrl: `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/settings/secrets/actions`,
+      requiredSecretNames: Object.keys(buildStorageSecretsMap(config)),
+    };
+  }
+}
+
+function explicitEnvVarKeys(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((key): key is string => typeof key === 'string');
+}
+
+function toDotenvText(envVars: Record<string, string>): string {
+  return Object.keys(envVars)
+    .sort()
+    .map((key) => {
+      const value = String(envVars[key] ?? '');
+      if (value === '' || /[\s#"'\\]/.test(value)) {
+        return `${key}="${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`;
+      }
+      return `${key}=${value}`;
+    })
+    .join('\n');
 }
 
 function parseEnv(raw: unknown): Record<string, string> {
@@ -1035,6 +1086,56 @@ export function createApp() {
     }
   });
 
+  /* ---------- Per-site environment variables ---------- */
+
+  app.post('/api/sites/:slug/env/get', async (c) => {
+    const auth = await enforceAuth(c);
+    if (auth instanceof Response) return auth;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const config = parseStorageConfig(body.config);
+      const slug = parseSiteSlug(c.req.param('slug') ?? '');
+      if (!slug) return jsonError('Invalid slug', 400);
+      const result = await getSiteEnvVars(config, slug);
+      return jsonResponse(result, 200);
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      const status = errorStatus(error);
+      if (status) return jsonError((error as Error).message, status);
+      return jsonError(formatStorageError(error), 502);
+    }
+  });
+
+  const handleSetSiteEnv = async (c: AppContext): Promise<Response> => {
+    const auth = await enforceAuth(c);
+    if (auth instanceof Response) return auth;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const config = parseStorageConfig(body.config);
+      const slug = parseSiteSlug(c.req.param('slug') ?? '');
+      if (!slug) return jsonError('Invalid slug', 400);
+      let normalized: Record<string, string>;
+      try {
+        normalized = validateAndNormalizeEnvVars(body.envVars);
+      } catch (validationError) {
+        return jsonError(
+          validationError instanceof Error ? validationError.message : String(validationError),
+          400
+        );
+      }
+      const result = await setSiteEnvVars(config, slug, normalized);
+      return jsonResponse(result, 200);
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      const status = errorStatus(error);
+      if (status) return jsonError((error as Error).message, status);
+      return jsonError(formatStorageError(error), 502);
+    }
+  };
+
+  app.put('/api/sites/:slug/env', handleSetSiteEnv);
+  app.post('/api/sites/:slug/env', handleSetSiteEnv);
+
   const handleActivateVersion = async (c: AppContext): Promise<Response> => {
     const auth = await enforceAuth(c);
     if (auth instanceof Response) return auth;
@@ -1320,6 +1421,7 @@ export function createApp() {
         enablePreviews: body.enablePreviews !== false,
         shipdropUrl:
           typeof body.shipdropUrl === 'string' ? body.shipdropUrl : undefined,
+        envVarKeys: explicitEnvVarKeys(body.envVarKeys),
       });
       return jsonResponse(workflow as unknown as JsonObject, 200);
     } catch (error) {
@@ -1437,6 +1539,16 @@ export function createApp() {
         throw error;
       }
 
+      let savedEnvKeys: string[] = [];
+      try {
+        const envResult = await getSiteEnvVars(config, registered.slug);
+        savedEnvKeys = envResult.envKeys;
+      } catch {
+        savedEnvKeys = [];
+      }
+      const envVarKeys = Array.from(
+        new Set([...savedEnvKeys, ...explicitEnvVarKeys(body.envVarKeys)])
+      );
       const shipdropUrl =
         auth.env.SHIPDROP_PUBLIC_BASE_URL?.trim() || new URL(c.req.url).origin;
       const workflow = generateShipDropWorkflow({
@@ -1447,7 +1559,17 @@ export function createApp() {
         outputDir,
         enablePreviews,
         shipdropUrl,
+        envVarKeys,
       });
+      const secretsResult =
+        body.syncSecrets !== false
+          ? await syncStorageSecretsBestEffort(
+              session.accessToken,
+              owner,
+              repo,
+              config
+            )
+          : undefined;
       let committed: Awaited<ReturnType<typeof commitWorkflowFile>>;
       try {
         committed = await commitWorkflowFile({
@@ -1482,6 +1604,7 @@ export function createApp() {
               repo,
               dispatched: false,
               github: registered.github,
+              ...(secretsResult ? { secretsResult } : {}),
             },
             200
           );
@@ -1518,6 +1641,7 @@ export function createApp() {
           workflowUrl,
           dispatched,
           ...(dispatchWarning ? { dispatchWarning } : {}),
+          ...(secretsResult ? { secretsResult } : {}),
           github: {
             ...registered.github,
             branch: finalBranch,
@@ -1580,6 +1704,22 @@ export function createApp() {
         const slug = sanitizeSlug(
           typeof body.slug === 'string' && body.slug.trim() ? body.slug : repo
         ) || 'my-site';
+        let savedEnvKeys: string[] = [];
+        if (body.config && typeof body.slug === 'string' && body.slug.trim()) {
+          try {
+            const config = parseStorageConfig(body.config);
+            const safeSlug = parseSiteSlug(body.slug.trim());
+            if (safeSlug) {
+              const envResult = await getSiteEnvVars(config, safeSlug);
+              savedEnvKeys = envResult.envKeys;
+            }
+          } catch {
+            savedEnvKeys = [];
+          }
+        }
+        const envVarKeys = Array.from(
+          new Set([...savedEnvKeys, ...explicitEnvVarKeys(body.envVarKeys)])
+        );
         yaml = generateShipDropWorkflow({
           slug,
           branch: branch ?? 'main',
@@ -1594,7 +1734,18 @@ export function createApp() {
           enablePreviews: body.enablePreviews !== false,
           shipdropUrl:
             typeof body.shipdropUrl === 'string' ? body.shipdropUrl : undefined,
+          envVarKeys,
         }).yaml;
+      }
+      let secretsResult: SyncRepoSecretsResult | undefined;
+      if (body.config && body.syncSecrets !== false) {
+        const config = parseStorageConfig(body.config);
+        secretsResult = await syncStorageSecretsBestEffort(
+          session.accessToken,
+          owner,
+          repo,
+          config
+        );
       }
       let result: Awaited<ReturnType<typeof commitWorkflowFile>>;
       try {
@@ -1624,13 +1775,80 @@ export function createApp() {
                 workflowYaml: yaml,
               }),
               branch: fallbackBranch,
+              ...(secretsResult ? { secretsResult } : {}),
             },
             403
           );
         }
         throw error;
       }
-      return jsonResponse(result as unknown as JsonObject, 200);
+      return jsonResponse(
+        {
+          ...result,
+          ...(secretsResult ? { secretsResult } : {}),
+        } as unknown as JsonObject,
+        200
+      );
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      return githubErrorResponse(error);
+    }
+  });
+
+  app.post('/api/github/repos/:owner/:repo/sync-env', async (c) => {
+    const session = await requireGithubSession(c);
+    if (session instanceof Response) return session;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const owner = c.req.param('owner') ?? '';
+      const repo = c.req.param('repo') ?? '';
+      let rawEnvVars: unknown = body.envVars;
+      if (rawEnvVars === undefined && body.config && typeof body.slug === 'string') {
+        const config = parseStorageConfig(body.config);
+        const slug = parseSiteSlug(body.slug);
+        if (!slug) return jsonError('Invalid slug', 400);
+        const loaded = await getSiteEnvVars(config, slug);
+        rawEnvVars = loaded.envVars;
+      }
+      let envVars: Record<string, string>;
+      try {
+        envVars = validateAndNormalizeEnvVars(rawEnvVars ?? {});
+      } catch (validationError) {
+        return jsonError(
+          validationError instanceof Error ? validationError.message : String(validationError),
+          400
+        );
+      }
+      const envVarKeys = Object.keys(envVars).sort();
+      const dotenvText = toDotenvText(envVars);
+      const result = await syncGitHubRepoVariables(
+        session.accessToken,
+        owner,
+        repo,
+        envVars
+      );
+      return jsonResponse({ ...result, envVarKeys, dotenvText }, 200);
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      return githubErrorResponse(error);
+    }
+  });
+
+  app.post('/api/github/repos/:owner/:repo/sync-secrets', async (c) => {
+    const session = await requireGithubSession(c);
+    if (session instanceof Response) return session;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const config = parseStorageConfig(body.config);
+      const owner = c.req.param('owner') ?? '';
+      const repo = c.req.param('repo') ?? '';
+      const secretsResult = await syncRepoSecrets(
+        session.accessToken,
+        owner,
+        repo,
+        buildStorageSecretsMap(config)
+      );
+      return jsonResponse({ secretsResult }, 200);
     } catch (error) {
       if (error instanceof StorageConfigError) return jsonError(error.message, 400);
       return githubErrorResponse(error);
