@@ -13,6 +13,7 @@ import type {
   DeleteResult,
   DeleteVersionResult,
   DeployResult,
+  GitHubSiteLink,
   ListVersionsResult,
   NormalizedFile,
   RenameResult,
@@ -43,10 +44,18 @@ export class SiteNotFoundError extends Error {
 
 export class SiteConflictError extends Error {
   readonly status = 409;
-  constructor(slug: string) {
+  readonly slug: string;
+  readonly suggestedSlug?: string;
+  constructor(slug: string, suggestedSlug?: string) {
     super(`A site with slug "${slug}" already exists`);
     this.name = 'SiteConflictError';
+    this.slug = slug;
+    this.suggestedSlug = suggestedSlug;
   }
+}
+
+export function generateUniqueSlugSuffix(): string {
+  return crypto.randomUUID().replace(/-/g, '').slice(0, 7);
 }
 
 export class VersionNotFoundError extends Error {
@@ -340,6 +349,30 @@ export interface DeployInput {
   note?: string;
   source?: 'upload' | 'github';
   commitSha?: string;
+  mode?: 'create' | 'update';
+  autoResolveSlug?: boolean;
+  github?: GitHubSiteLink;
+}
+
+export interface CheckSlugAvailabilityResult {
+  ok: true;
+  slug: string;
+  available: boolean;
+  suggestedSlug: string;
+}
+
+export interface RegisterGitHubSiteInput {
+  slug: string;
+  github: GitHubSiteLink;
+  autoResolveSlug?: boolean;
+}
+
+export interface RegisterGitHubSiteResult {
+  ok: true;
+  slug: string;
+  publicUrl: string;
+  createdAt: string;
+  github: GitHubSiteLink;
 }
 
 type S3ClientType = ReturnType<typeof createS3Client>;
@@ -367,6 +400,95 @@ async function listAllKeys(
       : undefined;
   } while (continuationToken);
   return keys;
+}
+
+async function slugPrefixExists(
+  client: S3ClientType,
+  bucket: string,
+  slug: string
+): Promise<boolean> {
+  const response = await client.send(
+    new ListObjectsV2Command({
+      Bucket: bucket,
+      Prefix: `sites/${slug}/`,
+      MaxKeys: 1,
+    })
+  );
+  return (response.Contents ?? []).length > 0;
+}
+
+async function generateUniqueSlug(
+  client: S3ClientType,
+  bucket: string,
+  slug: string
+): Promise<string> {
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const candidate = `${slug}-${generateUniqueSlugSuffix()}`;
+    if (!(await slugPrefixExists(client, bucket, candidate))) return candidate;
+  }
+  throw new SiteConflictError(slug);
+}
+
+/**
+ * O(1) existence check for a site slug using a single MaxKeys=1 list.
+ */
+export async function siteExists(
+  config: StorageConfig,
+  slug: string
+): Promise<boolean> {
+  const client = createS3Client(config);
+  try {
+    return await slugPrefixExists(client, config.bucket, slug);
+  } finally {
+    client.destroy();
+  }
+}
+
+/**
+ * Check whether a slug is free and return a verified-free suffixed suggestion
+ * when it is already taken.
+ */
+export async function checkSlugAvailability(
+  config: StorageConfig,
+  rawSlug: string
+): Promise<CheckSlugAvailabilityResult> {
+  const slug = sanitizeSlugClient(rawSlug);
+  const client = createS3Client(config);
+  try {
+    const exists = slug ? await slugPrefixExists(client, config.bucket, slug) : false;
+    if (!exists) {
+      return { ok: true, slug, available: true, suggestedSlug: slug };
+    }
+    const suggestedSlug = await generateUniqueSlug(client, config.bucket, slug);
+    return { ok: true, slug, available: false, suggestedSlug };
+  } finally {
+    client.destroy();
+  }
+}
+
+function normalizeGithubLink(raw: unknown): GitHubSiteLink | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const g = raw as Record<string, unknown>;
+  if (
+    typeof g.owner !== 'string' ||
+    typeof g.repo !== 'string' ||
+    typeof g.fullName !== 'string'
+  ) {
+    return undefined;
+  }
+  const link: GitHubSiteLink = {
+    owner: g.owner,
+    repo: g.repo,
+    fullName: g.fullName,
+    branch: typeof g.branch === 'string' && g.branch ? g.branch : 'main',
+  };
+  if (typeof g.workflowPath === 'string') link.workflowPath = g.workflowPath;
+  if (typeof g.framework === 'string') link.framework = g.framework;
+  if (typeof g.installCommand === 'string') link.installCommand = g.installCommand;
+  if (typeof g.buildCommand === 'string') link.buildCommand = g.buildCommand;
+  if (typeof g.outputDir === 'string') link.outputDir = g.outputDir;
+  if (typeof g.enablePreviews === 'boolean') link.enablePreviews = g.enablePreviews;
+  return link;
 }
 
 async function deleteAllKeys(
@@ -545,12 +667,24 @@ export async function deploySite(
 ): Promise<DeployResult> {
   const client = createS3Client(config);
   const bucket = config.bucket;
-  const slug = input.slug;
+  let slug = input.slug;
   const env = input.env ?? {};
   const createdAt = new Date().toISOString();
   const envKeys = Object.keys(env);
 
   try {
+    if (input.mode === 'create') {
+      const exists = await slugPrefixExists(client, bucket, slug);
+      if (exists) {
+        if (input.autoResolveSlug) {
+          slug = await generateUniqueSlug(client, bucket, slug);
+        } else {
+          const suggestedSlug = await generateUniqueSlug(client, bucket, slug);
+          throw new SiteConflictError(slug, suggestedSlug);
+        }
+      }
+    }
+
     const existing = await readSiteManifest(client, bucket, slug);
     const existingVersions = normalizeVersionList(existing?.versions);
     const nextNumber =
@@ -594,6 +728,7 @@ export async function deploySite(
     };
     const versions = sortVersions([version, ...existingVersions]);
 
+    const github = input.github ?? normalizeGithubLink(existing?.github);
     const manifest: SiteMetadata = {
       slug,
       createdAt,
@@ -605,6 +740,7 @@ export async function deploySite(
       activeVersion: versionId,
       versionCount: versions.length,
       versions,
+      ...(github ? { github } : {}),
     };
 
     await writeManifest(client, bucket, slug, manifest);
@@ -621,6 +757,7 @@ export async function deploySite(
       activeVersion: versionId,
       versionCount: versions.length,
       versions,
+      ...(github ? { github } : {}),
     };
   } finally {
     client.destroy();
@@ -723,6 +860,8 @@ export async function listSites(config: StorageConfig): Promise<SiteMetadata[]> 
                   ? parsed.activeVersion
                   : versions[0].id;
             }
+            const github = normalizeGithubLink(parsed.github);
+            if (github) result.github = github;
             return result;
           } catch {
             // Fall through to graceful fallback below.
@@ -858,7 +997,8 @@ export async function renameSite(
       })
     );
     if ((targetCheck.Contents ?? []).length > 0) {
-      throw new SiteConflictError(newSlug);
+      const suggestedSlug = await generateUniqueSlug(client, bucket, newSlug);
+      throw new SiteConflictError(newSlug, suggestedSlug);
     }
 
     const updatedAt = new Date().toISOString();
@@ -1286,6 +1426,100 @@ export async function deployPreview(
   } finally {
     client.destroy();
   }
+}
+
+export async function registerGitHubSite(
+  config: StorageConfig,
+  input: RegisterGitHubSiteInput
+): Promise<RegisterGitHubSiteResult> {
+  const client = createS3Client(config);
+  const bucket = config.bucket;
+  let slug = sanitizeSlugClient(input.slug);
+  if (!slug) {
+    throw new StorageConfigError('slug contains no valid characters');
+  }
+  const encoder = new TextEncoder();
+  try {
+    const exists = await slugPrefixExists(client, bucket, slug);
+    if (exists) {
+      if (input.autoResolveSlug) {
+        slug = await generateUniqueSlug(client, bucket, slug);
+      } else {
+        const suggestedSlug = await generateUniqueSlug(client, bucket, slug);
+        throw new SiteConflictError(slug, suggestedSlug);
+      }
+    }
+
+    const createdAt = new Date().toISOString();
+    const publicUrl = computePublicUrl(config, slug);
+    const repoLabel = escapeHtml(input.github.fullName);
+    const placeholder = [
+      '<!DOCTYPE html>',
+      '<html lang="en">',
+      '<head>',
+      '  <meta charset="UTF-8" />',
+      '  <meta name="viewport" content="width=device-width, initial-scale=1.0" />',
+      `  <title>${repoLabel} | ShipDrop</title>`,
+      '  <style>',
+      '    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #070b11; color: #e7eef7; font-family: Inter, ui-sans-serif, system-ui, sans-serif; }',
+      '    .card { max-width: 440px; margin: 24px; padding: 28px; border: 1px solid #1c2838; border-radius: 16px; background: #0f1621; }',
+      '    h1 { margin: 0 0 8px; font-size: 18px; }',
+      '    p { margin: 0; color: #8798ad; font-size: 14px; line-height: 1.5; }',
+      '    code { color: #67e8f9; }',
+      '  </style>',
+      '</head>',
+      '<body>',
+      '  <main class="card">',
+      `    <h1>Building via GitHub Actions...</h1>`,
+      `    <p>ShipDrop is deploying <code>${repoLabel}</code>. This page updates when the workflow finishes.</p>`,
+      '  </main>',
+      '</body>',
+      '</html>',
+      '',
+    ].join('\n');
+    const placeholderBytes = encoder.encode(placeholder);
+
+    await client.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: `sites/${slug}/index.html`,
+        Body: placeholderBytes,
+        ContentType: 'text/html; charset=utf-8',
+        CacheControl: 'no-cache',
+      })
+    );
+
+    const manifest: SiteMetadata = {
+      slug,
+      createdAt,
+      updatedAt: createdAt,
+      fileCount: 1,
+      envKeys: [],
+      totalBytes: placeholderBytes.byteLength,
+      publicUrl,
+      github: input.github,
+    };
+    await writeManifest(client, bucket, slug, manifest);
+
+    return {
+      ok: true,
+      slug,
+      publicUrl,
+      createdAt,
+      github: input.github,
+    };
+  } finally {
+    client.destroy();
+  }
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function sanitizeSlugClient(input: string): string {

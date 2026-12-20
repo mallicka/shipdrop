@@ -34,6 +34,19 @@ export interface SitePreview {
   publicUrl: string;
 }
 
+export interface GitHubSiteLink {
+  owner: string;
+  repo: string;
+  fullName: string;
+  branch: string;
+  workflowPath?: string;
+  framework?: string;
+  installCommand?: string;
+  buildCommand?: string;
+  outputDir?: string;
+  enablePreviews?: boolean;
+}
+
 export interface SiteMetadata {
   slug: string;
   createdAt: string;
@@ -46,6 +59,7 @@ export interface SiteMetadata {
   activeVersion?: string;
   versionCount?: number;
   versions?: SiteVersion[];
+  github?: GitHubSiteLink;
 }
 
 export interface DeployResult {
@@ -60,6 +74,7 @@ export interface DeployResult {
   activeVersion?: string;
   versionCount?: number;
   versions?: SiteVersion[];
+  github?: GitHubSiteLink;
 }
 
 export interface NormalizedFile {

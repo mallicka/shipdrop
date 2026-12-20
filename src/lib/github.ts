@@ -542,6 +542,8 @@ export interface GithubRepoSummary {
   private: boolean;
   updatedAt: string;
   htmlUrl: string;
+  language: string | null;
+  description: string | null;
 }
 
 export async function listGithubRepos(
@@ -569,8 +571,164 @@ export async function listGithubRepos(
       private: Boolean(repo.private),
       updatedAt: typeof repo.updated_at === 'string' ? repo.updated_at : '',
       htmlUrl: typeof repo.html_url === 'string' ? repo.html_url : '',
+      language: typeof repo.language === 'string' ? repo.language : null,
+      description: typeof repo.description === 'string' ? repo.description : null,
     };
   });
+}
+
+export interface GithubConnectionTestResult {
+  ok: boolean;
+  connected: boolean;
+  user?: GithubUser;
+  scopes?: string[];
+  rateLimit?: { remaining: number | null; limit: number | null };
+  latencyMs: number;
+  repoAccessOk: boolean;
+  message: string;
+  error?: string;
+}
+
+function parseGithubScopes(header: string | null): string[] {
+  if (!header) return [];
+  return header
+    .split(',')
+    .map((scope) => scope.trim())
+    .filter(Boolean);
+}
+
+function parseHeaderNumber(header: string | null): number | null {
+  if (header === null || header.trim() === '') return null;
+  const value = Number(header);
+  return Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Live GitHub connection test: verifies the token with GET /user and checks
+ * repository access with GET /user/repos?per_page=1.
+ */
+export async function testGithubConnection(
+  accessToken: string,
+  fetchImpl: FetchLike = fetch as unknown as FetchLike
+): Promise<GithubConnectionTestResult> {
+  const startedAt = Date.now();
+  let userRes: Response;
+  try {
+    userRes = await fetchImpl('https://api.github.com/user', {
+      headers: ghHeaders(accessToken),
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      connected: false,
+      latencyMs: Date.now() - startedAt,
+      repoAccessOk: false,
+      error: `Could not reach GitHub (${error instanceof Error ? error.message : String(error)}). Check the server network connection and try again.`,
+      message: 'Connection test failed.',
+    };
+  }
+
+  const scopes = parseGithubScopes(userRes.headers.get('x-oauth-scopes'));
+  const rateLimit = {
+    remaining: parseHeaderNumber(userRes.headers.get('x-ratelimit-remaining')),
+    limit: parseHeaderNumber(userRes.headers.get('x-ratelimit-limit')),
+  };
+
+  if (!userRes.ok) {
+    const detail = await readError(userRes);
+    const error =
+      userRes.status === 401
+        ? `GitHub token expired or was revoked (${detail}). Disconnect and connect GitHub again.`
+        : `GitHub connection check failed: ${detail}`;
+    return {
+      ok: false,
+      connected: false,
+      scopes,
+      rateLimit,
+      latencyMs: Date.now() - startedAt,
+      repoAccessOk: false,
+      error,
+      message: 'Connection test failed.',
+    };
+  }
+
+  let user: GithubUser;
+  try {
+    const data = (await userRes.json()) as {
+      login?: string;
+      name?: string | null;
+      avatar_url?: string;
+    };
+    if (!data.login) {
+      return {
+        ok: false,
+        connected: false,
+        scopes,
+        rateLimit,
+        latencyMs: Date.now() - startedAt,
+        repoAccessOk: false,
+        error: 'GitHub user response did not include a login. Reconnect GitHub.',
+        message: 'Connection test failed.',
+      };
+    }
+    user = {
+      login: data.login,
+      name: data.name || data.login,
+      avatarUrl: data.avatar_url || '',
+    };
+  } catch {
+    return {
+      ok: false,
+      connected: false,
+      scopes,
+      rateLimit,
+      latencyMs: Date.now() - startedAt,
+      repoAccessOk: false,
+      error: 'GitHub returned an unreadable user response. Try the connection test again.',
+      message: 'Connection test failed.',
+    };
+  }
+
+  let repoAccessOk = false;
+  let repoError: string | undefined;
+  try {
+    const repoRes = await fetchImpl('https://api.github.com/user/repos?per_page=1', {
+      headers: ghHeaders(accessToken),
+    });
+    repoAccessOk = repoRes.ok;
+    if (!repoRes.ok) {
+      repoError = `Repository access failed: ${await readError(repoRes)}`;
+    }
+  } catch (error) {
+    repoAccessOk = false;
+    repoError = `Repository access check failed: ${error instanceof Error ? error.message : String(error)}`;
+  }
+
+  const latencyMs = Date.now() - startedAt;
+  if (!repoAccessOk) {
+    return {
+      ok: false,
+      connected: true,
+      user,
+      scopes,
+      rateLimit,
+      latencyMs,
+      repoAccessOk: false,
+      error: repoError || 'Repository access failed. Check the token repo scope.',
+      message: 'GitHub user verified, but repository access failed.',
+    };
+  }
+
+  return {
+    ok: true,
+    connected: true,
+    user,
+    scopes,
+    rateLimit,
+    latencyMs,
+    repoAccessOk: true,
+    message: `Connected as @${user.login}. Repository access is OK.`,
+  };
 }
 
 export async function detectGithubRepo(

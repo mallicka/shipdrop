@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono';
 import { UI_HTML } from './client-bundle.generated.js';
 import {
   activateSiteVersion,
+  checkSlugAvailability,
   deletePreview,
   deleteSite,
   deleteSiteVersion,
@@ -12,6 +13,7 @@ import {
   listSiteVersions,
   listSites,
   PreviewNotFoundError,
+  registerGitHubSite,
   renameSite,
   SiteConflictError,
   SiteNotFoundError,
@@ -33,6 +35,7 @@ import {
   listGithubWorkflowRuns,
   readGithubSession,
   sealGithubSession,
+  testGithubConnection,
   type GithubSessionPayload,
 } from './lib/github.js';
 import { handleSiteProxy } from './lib/site-proxy.js';
@@ -42,7 +45,7 @@ import {
   NormalizeError,
   sanitizeSlug,
 } from './lib/normalize.js';
-import type { InputFile, StorageConfig } from './lib/types.js';
+import type { GitHubSiteLink, InputFile, StorageConfig } from './lib/types.js';
 import { getRuntimeEnv, isAuthRequired, type RuntimeEnv } from './lib/env.js';
 import {
   isEmailAllowed,
@@ -300,6 +303,19 @@ function githubErrorResponse(error: unknown): Response {
       ? 404
       : 502;
   return jsonError(message, status);
+}
+
+function slugConflictResponse(slug: string, error: SiteConflictError): Response {
+  return jsonResponse(
+    {
+      ok: false,
+      code: 'SLUG_CONFLICT',
+      error: error.message,
+      slug,
+      suggestedSlug: error.suggestedSlug,
+    },
+    409
+  );
 }
 
 interface FormDataLike { get(name: string): unknown; getAll(name: string): unknown[]; }
@@ -717,6 +733,23 @@ export function createApp() {
       const noteField = form.get('note');
       const sourceField = form.get('source');
       const commitField = form.get('commitSha');
+      const modeField = form.get('mode');
+      const mode = modeField === 'create' || modeField === 'update' ? modeField : undefined;
+      const autoResolveField = form.get('autoResolveSlug');
+      const autoResolveSlug =
+        autoResolveField === 'true' || autoResolveField === '1';
+      let githubField: GitHubSiteLink | undefined;
+      const githubRaw = form.get('github');
+      if (typeof githubRaw === 'string' && githubRaw.trim()) {
+        try {
+          const parsed = JSON.parse(githubRaw) as unknown;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            githubField = parsed as GitHubSiteLink;
+          }
+        } catch {
+          return jsonError('github must be valid JSON', 400);
+        }
+      }
       const result = await deploySite(config, {
         slug,
         files: normalized,
@@ -725,6 +758,9 @@ export function createApp() {
         source: sourceField === 'github' ? 'github' : 'upload',
         commitSha:
           typeof commitField === 'string' && commitField.trim() ? commitField.trim() : undefined,
+        mode,
+        autoResolveSlug,
+        github: githubField,
       });
 
       const responseBody: JsonObject = { ...result };
@@ -743,6 +779,32 @@ export function createApp() {
         responseBody.emailNotification = emailNotification;
       }
       return jsonResponse(responseBody, 200);
+    } catch (error) {
+      if (error instanceof SiteConflictError) {
+        return slugConflictResponse(error.slug, error);
+      }
+      if (error instanceof StorageConfigError) {
+        return jsonError(error.message, 400);
+      }
+      return jsonError(formatStorageError(error), 502);
+    }
+  });
+
+  app.post('/api/sites/check-slug', async (c) => {
+    const auth = await enforceAuth(c);
+    if (auth instanceof Response) return auth;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const config = parseStorageConfig(body.config);
+      if (typeof body.slug !== 'string') {
+        return jsonError('slug is required', 400);
+      }
+      const slug = sanitizeSlug(body.slug);
+      if (!slug) {
+        return jsonError('slug contains no valid characters', 400);
+      }
+      const result = await checkSlugAvailability(config, slug);
+      return jsonResponse(result, 200);
     } catch (error) {
       if (error instanceof StorageConfigError) {
         return jsonError(error.message, 400);
@@ -790,7 +852,12 @@ export function createApp() {
         return jsonError('New slug must be different from the current slug', 400);
       }
 
-      const result = await renameSite(config, oldSlug, newSlug);
+      let targetSlug = newSlug;
+      if (body.autoResolveSlug === true) {
+        const availability = await checkSlugAvailability(config, newSlug);
+        targetSlug = availability.suggestedSlug;
+      }
+      const result = await renameSite(config, oldSlug, targetSlug);
       const responseBody: JsonObject = { ...result };
       if (auth.user) {
         const emailNotification = await sendRenameNotification({
@@ -814,7 +881,7 @@ export function createApp() {
         return jsonError(error.message, 404);
       }
       if (error instanceof SiteConflictError) {
-        return jsonError(error.message, 409);
+        return slugConflictResponse(error.slug, error);
       }
       return jsonError(formatStorageError(error), 502);
     }
@@ -1183,6 +1250,180 @@ export function createApp() {
     } catch (error) {
       if (error instanceof StorageConfigError) return jsonError(error.message, 400);
       return jsonError(formatStorageError(error), 502);
+    }
+  });
+
+  const handleGithubTest = async (c: AppContext): Promise<Response> => {
+    const session = await getGithubSession(c);
+    if (!session) {
+      return jsonResponse(
+        {
+          ok: false,
+          connected: false,
+          error: 'Not connected to GitHub. Click Connect GitHub first.',
+        },
+        401
+      );
+    }
+    try {
+      const result = await testGithubConnection(session.accessToken);
+      return jsonResponse(result as unknown as JsonObject, 200);
+    } catch (error) {
+      return githubErrorResponse(error);
+    }
+  };
+
+  app.get('/api/github/test', handleGithubTest);
+  app.post('/api/github/test', handleGithubTest);
+
+  app.post('/api/github/import', async (c) => {
+    const auth = await enforceAuth(c);
+    if (auth instanceof Response) return auth;
+    const session = await requireGithubSession(c);
+    if (session instanceof Response) return session;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const config = parseStorageConfig(body.config);
+      const owner = typeof body.owner === 'string' ? body.owner.trim() : '';
+      const repo = typeof body.repo === 'string' ? body.repo.trim() : '';
+      if (!owner || !repo) {
+        return jsonError('owner and repo are required', 400);
+      }
+      const rawSlug =
+        typeof body.slug === 'string' && body.slug.trim() ? body.slug : repo;
+      const slug = sanitizeSlug(rawSlug);
+      if (!slug) {
+        return jsonError('slug contains no valid characters', 400);
+      }
+      const branch =
+        typeof body.branch === 'string' && body.branch.trim()
+          ? body.branch.trim()
+          : 'main';
+      const installCommand =
+        typeof body.installCommand === 'string' ? body.installCommand : '';
+      const buildCommand =
+        typeof body.buildCommand === 'string' ? body.buildCommand : '';
+      const outputDir =
+        typeof body.outputDir === 'string' && body.outputDir.trim()
+          ? body.outputDir.trim()
+          : '.';
+      const enablePreviews = body.enablePreviews !== false;
+      const autoResolveSlug = body.autoResolveSlug === true;
+      const triggerDispatch = body.triggerDispatch !== false;
+      const allowDuplicateRepo = body.allowDuplicateRepo === true;
+      const framework =
+        typeof body.framework === 'string' && body.framework.trim()
+          ? body.framework.trim()
+          : undefined;
+      const fullName = `${owner}/${repo}`;
+
+      const sites = await listSites(config);
+      const existing = sites.find(
+        (site) =>
+          site.github?.fullName?.toLowerCase() === fullName.toLowerCase()
+      );
+      if (existing && !allowDuplicateRepo) {
+        return jsonResponse(
+          {
+            ok: false,
+            code: 'REPO_ALREADY_IMPORTED',
+            error: `${fullName} is already imported as "${existing.slug}". Open that site or import another copy.`,
+            existingSlug: existing.slug,
+          },
+          409
+        );
+      }
+
+      const workflowPath = '.github/workflows/shipdrop.yml';
+      const github: GitHubSiteLink = {
+        owner,
+        repo,
+        fullName,
+        branch,
+        workflowPath,
+        ...(framework ? { framework } : {}),
+        installCommand,
+        buildCommand,
+        outputDir,
+        enablePreviews,
+      };
+
+      let registered: Awaited<ReturnType<typeof registerGitHubSite>>;
+      try {
+        registered = await registerGitHubSite(config, {
+          slug,
+          github,
+          autoResolveSlug,
+        });
+      } catch (error) {
+        if (error instanceof SiteConflictError) {
+          return slugConflictResponse(error.slug, error);
+        }
+        throw error;
+      }
+
+      const shipdropUrl =
+        auth.env.SHIPDROP_PUBLIC_BASE_URL?.trim() || new URL(c.req.url).origin;
+      const workflow = generateShipDropWorkflow({
+        slug: registered.slug,
+        branch,
+        installCommand,
+        buildCommand,
+        outputDir,
+        enablePreviews,
+        shipdropUrl,
+      });
+      const committed = await commitWorkflowFile({
+        accessToken: session.accessToken,
+        owner,
+        repo,
+        branch,
+        yaml: workflow.yaml,
+      });
+
+      let dispatched = false;
+      let dispatchWarning: string | undefined;
+      if (triggerDispatch) {
+        try {
+          await dispatchGithubWorkflow({
+            accessToken: session.accessToken,
+            owner,
+            repo,
+            branch,
+          });
+          dispatched = true;
+        } catch (error) {
+          dispatchWarning =
+            error instanceof Error ? error.message : String(error);
+        }
+      }
+
+      const finalBranch = committed.branch || branch;
+      const finalWorkflowPath = committed.path || workflowPath;
+      const workflowUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/blob/${encodeURIComponent(finalBranch)}/${finalWorkflowPath}`;
+      return jsonResponse(
+        {
+          ok: true,
+          slug: registered.slug,
+          publicUrl: registered.publicUrl,
+          workflowPath: finalWorkflowPath,
+          workflowUrl,
+          dispatched,
+          ...(dispatchWarning ? { dispatchWarning } : {}),
+          github: {
+            ...registered.github,
+            branch: finalBranch,
+            workflowPath: finalWorkflowPath,
+          },
+        },
+        200
+      );
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      if (error instanceof SiteConflictError) {
+        return slugConflictResponse(error.slug, error);
+      }
+      return githubErrorResponse(error);
     }
   });
 

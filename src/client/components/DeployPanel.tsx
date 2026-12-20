@@ -1,4 +1,4 @@
-import { useRef, useState, type DragEvent } from 'react';
+import { useEffect, useRef, useState, type DragEvent } from 'react';
 import type { StorageConfigPayload } from '../db';
 
 export interface DeployResultView {
@@ -10,6 +10,8 @@ export interface DeployResultView {
   envKeys: string[];
   createdAt: string;
   versionId?: string;
+  code?: string;
+  suggestedSlug?: string;
   error?: string;
 }
 
@@ -78,8 +80,63 @@ export function DeployPanel({
   const [statusKind, setStatusKind] = useState<'ok' | 'err' | 'info' | ''>('');
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<DeployResultView | null>(null);
+  const [slugCheck, setSlugCheck] = useState<{
+    status: 'idle' | 'checking' | 'done' | 'error';
+    available?: boolean;
+    suggestedSlug?: string;
+    error?: string;
+  }>({ status: 'idle' });
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+
+  // Live slug availability check for new uploads with a custom slug.
+  useEffect(() => {
+    if (existingSlug || !config || !slug.trim()) {
+      setSlugCheck({ status: 'idle' });
+      return undefined;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      setSlugCheck({ status: 'checking' });
+      try {
+        const res = await fetch('/api/sites/check-slug', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ config, slug: slug.trim() }),
+          signal: controller.signal,
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          available?: boolean;
+          suggestedSlug?: string;
+          error?: string;
+        };
+        if (controller.signal.aborted) return;
+        if (!res.ok || !data.ok) {
+          setSlugCheck({
+            status: 'error',
+            error: data.error || `Slug check failed (HTTP ${res.status})`,
+          });
+          return;
+        }
+        setSlugCheck({
+          status: 'done',
+          available: Boolean(data.available),
+          suggestedSlug: data.suggestedSlug,
+        });
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setSlugCheck({
+          status: 'error',
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }, 350);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [config, existingSlug, slug]);
 
   function addFiles(list: Array<{ file: File; path: string }>) {
     if (!list.length) return;
@@ -150,6 +207,7 @@ export function DeployPanel({
     }
     const form = new FormData();
     form.append('config', JSON.stringify(config));
+    form.append('mode', existingSlug ? 'update' : 'create');
     const finalSlug = existingSlug || slug.trim();
     if (finalSlug) form.append('slug', finalSlug);
     form.append('env', JSON.stringify(env));
@@ -164,6 +222,13 @@ export function DeployPanel({
       const res = await fetch('/api/deploy', { method: 'POST', body: form });
       const data = (await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))) as DeployResultView;
       if (!res.ok || !data.ok) {
+        if (data.code === 'SLUG_CONFLICT' && data.suggestedSlug) {
+          setSlugCheck({
+            status: 'done',
+            available: false,
+            suggestedSlug: data.suggestedSlug,
+          });
+        }
         const message = data.error || `Deploy failed (HTTP ${res.status})`;
         setStatus(message);
         setStatusKind('err');
@@ -289,6 +354,33 @@ export function DeployPanel({
               value={slug}
               onChange={(e) => setSlug(e.target.value)}
             />
+            {slugCheck.status === 'checking' && (
+              <div className="muted">Checking slug availability…</div>
+            )}
+            {slugCheck.status === 'done' && slugCheck.available && (
+              <div className="status ok" style={{ marginTop: 0 }}>
+                {slug.trim()} is available
+              </div>
+            )}
+            {slugCheck.status === 'done' && !slugCheck.available && slugCheck.suggestedSlug && (
+              <div className="status err" style={{ marginTop: 0 }}>
+                Slug taken —{' '}
+                <button
+                  type="button"
+                  className="btn small amber"
+                  onClick={() => setSlug(slugCheck.suggestedSlug || '')}
+                >
+                  Use {slugCheck.suggestedSlug}
+                </button>
+                <div className="muted" style={{ marginTop: 4 }}>
+                  To publish a new version of an existing site, open its Site Details and use
+                  Quick Re-Deploy.
+                </div>
+              </div>
+            )}
+            {slugCheck.status === 'error' && (
+              <div className="muted">{slugCheck.error}</div>
+            )}
           </div>
         </>
       )}
@@ -357,6 +449,11 @@ export function DeployPanel({
         </div>
       )}
 
+      {existingSlug && (
+        <div className="muted mt">
+          Publishing a new version to existing site <code>{existingSlug}</code>.
+        </div>
+      )}
       <div className="row mt">
         <button className={`btn ${existingSlug ? '' : 'primary'}`} type="button" disabled={busy} onClick={deploy}>
           {busy ? 'Deploying…' : existingSlug ? '↑ Publish New Version' : '🚀 Deploy Site'}

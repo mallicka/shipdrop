@@ -22,6 +22,7 @@ import {
 import { AuthGate } from './components/AuthGate';
 import { DeployPanel, type DeployResultView } from './components/DeployPanel';
 import { FolderSidebar } from './components/FolderSidebar';
+import { ImportFromGitHubSection } from './components/ImportFromGitHubSection';
 import { SiteDetailsModal } from './components/SiteDetailsModal';
 import { StorageProfileModal } from './components/StorageProfileModal';
 
@@ -34,6 +35,18 @@ interface Site {
   publicUrl: string;
   activeVersion?: string;
   versionCount?: number;
+  github?: {
+    owner: string;
+    repo: string;
+    fullName: string;
+    branch: string;
+    workflowPath?: string;
+    framework?: string;
+    installCommand?: string;
+    buildCommand?: string;
+    outputDir?: string;
+    enablePreviews?: boolean;
+  };
 }
 
 interface AuthState {
@@ -102,9 +115,12 @@ function DraggableSiteCard({
         </span>
       </div>
       <div className="site-url">{proxyUrl}</div>
-      {meta?.githubOwner && meta.githubRepo && (
+      {((meta?.githubOwner && meta.githubRepo) || site.github) && (
         <div className="site-meta" style={{ marginTop: 4 }}>
-          GitHub: {meta.githubOwner}/{meta.githubRepo}
+          GitHub:{' '}
+          {meta?.githubOwner && meta.githubRepo
+            ? `${meta.githubOwner}/${meta.githubRepo}`
+            : site.github?.fullName}
         </div>
       )}
       <div className="site-card-footer">
@@ -552,6 +568,18 @@ export default function App() {
                   toast={addToast}
                 />
               </section>
+
+              <ImportFromGitHubSection
+                config={activeConfig}
+                sites={sites}
+                metas={metas}
+                onImported={() => {
+                  if (activeProfile) void loadSitesForProfile(activeProfile);
+                }}
+                onOpenSiteDetails={(slug) => setSelectedSlug(slug)}
+                updateMeta={updateMeta}
+                toast={addToast}
+              />
 
               <section className="card">
                 <div className="card-head">

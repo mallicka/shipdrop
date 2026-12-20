@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { zipSync, strToU8 } from 'fflate';
 import { createApp } from '../src/app';
 import {
@@ -14,9 +14,12 @@ import {
   listGithubWorkflowRuns,
   readGithubSession,
   sealGithubSession,
+  testGithubConnection,
   type FetchLike,
 } from '../src/lib/github';
 import type { RuntimeEnv } from '../src/lib/env';
+import type { StorageConfig } from '../src/lib/types';
+import { startMockS3, type MockS3Server } from './mock-s3';
 
 const SECRET = 'github-oauth-test-secret-1234567890-abcdef';
 
@@ -241,6 +244,19 @@ describe('GitHub API helpers with injected fetch', () => {
             private: false,
             updated_at: '2026-01-01T00:00:00Z',
             html_url: 'https://github.com/acme/site',
+            language: 'TypeScript',
+            description: 'Acme marketing site',
+          },
+          {
+            full_name: 'acme/plain',
+            owner: { login: 'acme' },
+            name: 'plain',
+            default_branch: 'main',
+            private: true,
+            updated_at: '2026-01-02T00:00:00Z',
+            html_url: 'https://github.com/acme/plain',
+            language: null,
+            description: null,
           },
         ]);
       }
@@ -259,8 +275,78 @@ describe('GitHub API helpers with injected fetch', () => {
         private: false,
         updatedAt: '2026-01-01T00:00:00Z',
         htmlUrl: 'https://github.com/acme/site',
+        language: 'TypeScript',
+        description: 'Acme marketing site',
+      },
+      {
+        fullName: 'acme/plain',
+        owner: 'acme',
+        name: 'plain',
+        defaultBranch: 'main',
+        private: true,
+        updatedAt: '2026-01-02T00:00:00Z',
+        htmlUrl: 'https://github.com/acme/plain',
+        language: null,
+        description: null,
       },
     ]);
+  });
+
+  test('testGithubConnection verifies user, scopes, rate limit and repo access', async () => {
+    const fetchImpl: FetchLike = async (url) => {
+      if (String(url).includes('/user/repos')) {
+        return jsonResponse([], 200);
+      }
+      return jsonResponse(
+        { login: 'octocat', name: 'The Octocat', avatar_url: 'https://a/b.png' },
+        200,
+        {
+          'x-oauth-scopes': 'repo, workflow, read:user',
+          'x-ratelimit-remaining': '4987',
+          'x-ratelimit-limit': '5000',
+        }
+      );
+    };
+    const result = await testGithubConnection('gho_tok', fetchImpl);
+    expect(result.ok).toBe(true);
+    expect(result.connected).toBe(true);
+    expect(result.user).toEqual({
+      login: 'octocat',
+      name: 'The Octocat',
+      avatarUrl: 'https://a/b.png',
+    });
+    expect(result.scopes).toEqual(['repo', 'workflow', 'read:user']);
+    expect(result.rateLimit).toEqual({ remaining: 4987, limit: 5000 });
+    expect(result.repoAccessOk).toBe(true);
+    expect(typeof result.latencyMs).toBe('number');
+    expect(result.latencyMs).toBeGreaterThanOrEqual(0);
+    expect(result.message).toContain('@octocat');
+  });
+
+  test('testGithubConnection reports an actionable error for an expired or revoked token', async () => {
+    const fetchImpl: FetchLike = async () =>
+      jsonResponse({ message: 'Bad credentials' }, 401);
+    const result = await testGithubConnection('gho_bad', fetchImpl);
+    expect(result.ok).toBe(false);
+    expect(result.connected).toBe(false);
+    expect(result.repoAccessOk).toBe(false);
+    expect(result.error).toContain('expired');
+    expect(result.error?.toLowerCase()).toContain('connect');
+  });
+
+  test('testGithubConnection reports repo access failures while keeping the verified user', async () => {
+    const fetchImpl: FetchLike = async (url) => {
+      if (String(url).includes('/user/repos')) {
+        return jsonResponse({ message: 'Resource not accessible' }, 403);
+      }
+      return jsonResponse({ login: 'octocat', name: 'Octo', avatar_url: '' });
+    };
+    const result = await testGithubConnection('gho_tok', fetchImpl);
+    expect(result.ok).toBe(false);
+    expect(result.connected).toBe(true);
+    expect(result.user?.login).toBe('octocat');
+    expect(result.repoAccessOk).toBe(false);
+    expect(result.error).toContain('Repository access failed');
   });
 
   test('detectGithubRepo reads the root listing and decodes package.json', async () => {
@@ -633,5 +719,343 @@ describe('GitHub API endpoints', () => {
     expect(res.status).toBe(200);
     const cookies = setCookiesFrom(res);
     expect(cookies.some((c) => c.startsWith('shipdrop_gh_session=') && c.includes('Max-Age=0'))).toBe(true);
+  });
+});
+
+describe('GitHub connection test endpoint', () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test('GET and POST /api/github/test return 401 when GitHub is not connected', async () => {
+    const app = createApp();
+    for (const method of ['GET', 'POST'] as const) {
+      const res = await app.request('/api/github/test', { method }, makeEnv());
+      expect(res.status).toBe(401);
+      const data = (await res.json()) as { ok: boolean; connected: boolean; error: string };
+      expect(data.ok).toBe(false);
+      expect(data.connected).toBe(false);
+      expect(data.error).toBe('Not connected to GitHub. Click Connect GitHub first.');
+    }
+  });
+
+  test('GET /api/github/test performs a live check with the encrypted session cookie', async () => {
+    const app = createApp();
+    const token = await sealGithubSession(SECRET, {
+      accessToken: 'gho_test',
+      user: { login: 'octocat', name: 'Octo', avatarUrl: '' },
+    });
+    const cookie = `shipdrop_gh_session=${token}`;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/user/repos?per_page=1')) {
+        return jsonResponse([], 200, { 'x-ratelimit-remaining': '4998', 'x-ratelimit-limit': '5000' });
+      }
+      if (url === 'https://api.github.com/user') {
+        return jsonResponse(
+          { login: 'octocat', name: 'The Octocat', avatar_url: 'https://a/b.png' },
+          200,
+          {
+            'x-oauth-scopes': 'repo, workflow',
+            'x-ratelimit-remaining': '4999',
+            'x-ratelimit-limit': '5000',
+          }
+        );
+      }
+      return jsonResponse({ message: 'not found' }, 404);
+    }) as typeof fetch;
+
+    const res = await app.request('/api/github/test', { headers: { cookie } }, makeEnv());
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      ok: boolean;
+      connected: boolean;
+      user: { login: string; name: string; avatarUrl: string };
+      scopes: string[];
+      rateLimit: { remaining: number; limit: number };
+      latencyMs: number;
+      repoAccessOk: boolean;
+      message: string;
+    };
+    expect(data.ok).toBe(true);
+    expect(data.connected).toBe(true);
+    expect(data.user.login).toBe('octocat');
+    expect(data.scopes).toEqual(['repo', 'workflow']);
+    expect(data.rateLimit).toEqual({ remaining: 4999, limit: 5000 });
+    expect(data.repoAccessOk).toBe(true);
+    expect(typeof data.latencyMs).toBe('number');
+    expect(data.message).toContain('octocat');
+  });
+
+  test('returns an actionable ok:false result when the token is expired', async () => {
+    const app = createApp();
+    const token = await sealGithubSession(SECRET, {
+      accessToken: 'gho_expired',
+      user: { login: 'octocat', name: 'Octo', avatarUrl: '' },
+    });
+    globalThis.fetch = (async () =>
+      jsonResponse({ message: 'Bad credentials' }, 401)) as unknown as typeof fetch;
+    const res = await app.request(
+      '/api/github/test',
+      { method: 'POST', headers: { cookie: `shipdrop_gh_session=${token}` } },
+      makeEnv()
+    );
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as { ok: boolean; connected: boolean; error: string };
+    expect(data.ok).toBe(false);
+    expect(data.connected).toBe(false);
+    expect(data.error).toContain('expired');
+  });
+});
+
+describe('POST /api/github/import', () => {
+  const originalFetch = globalThis.fetch;
+  let mock: MockS3Server;
+  let baseConfig: StorageConfig;
+
+  beforeAll(() => {
+    mock = startMockS3({ bucket: 'shipdrop', accessKeyId: 'minioadmin' });
+    baseConfig = {
+      endpoint: mock.endpoint,
+      region: 'us-east-1',
+      bucket: 'shipdrop',
+      accessKeyId: 'minioadmin',
+      secretAccessKey: 'minioadmin',
+      forcePathStyle: true,
+      publicBaseUrl: 'https://cdn.example.com',
+    };
+  });
+
+  afterAll(() => {
+    mock.stop();
+  });
+
+  beforeEach(() => {
+    for (const key of mock.listKeys()) mock.objects.delete(key);
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  async function cookieHeader(): Promise<string> {
+    const token = await sealGithubSession(SECRET, {
+      accessToken: 'gho_import',
+      user: { login: 'octocat', name: 'Octo', avatarUrl: '' },
+    });
+    return `shipdrop_gh_session=${token}`;
+  }
+
+  function installGithubMock(options: { dispatchFails?: boolean } = {}) {
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url, method, body });
+      if (method === 'PUT' && url.includes('/contents/.github/workflows/shipdrop.yml')) {
+        return jsonResponse({ content: { sha: 'new-sha' } }, 201);
+      }
+      if (url.includes('/contents/.github/workflows/shipdrop.yml') && method === 'GET') {
+        return jsonResponse({ message: 'Not Found' }, 404);
+      }
+      if (url.includes('/actions/workflows/shipdrop.yml/dispatches')) {
+        if (options.dispatchFails) {
+          return jsonResponse({ message: 'Workflow does not have workflow_dispatch trigger' }, 422);
+        }
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({ message: 'not found' }, 404);
+    }) as typeof fetch;
+    return calls;
+  }
+
+  async function importRequest(body: Record<string, unknown>, cookie?: string) {
+    const app = createApp();
+    return app.request(
+      '/api/github/import',
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(cookie ? { cookie } : {}),
+        },
+        body: JSON.stringify({ config: baseConfig, ...body }),
+      },
+      makeEnv()
+    );
+  }
+
+  test('requires a connected GitHub session', async () => {
+    const res = await importRequest({ owner: 'acme', repo: 'site', slug: 'acme-site' });
+    expect(res.status).toBe(401);
+  });
+
+  test('requires ShipDrop authentication in production auth mode', async () => {
+    const cookie = await cookieHeader();
+    const app = createApp();
+    const env = makeEnv({
+      NODE_ENV: 'production',
+      SHIPDROP_REQUIRE_AUTH: 'true',
+      VERCEL: '1',
+      ALLOWED_EMAILS: 'owner@example.com',
+    });
+    const res = await app.request(
+      '/api/github/import',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ config: baseConfig, owner: 'acme', repo: 'site', slug: 'acme-site' }),
+      },
+      env
+    );
+    expect(res.status).toBe(401);
+    expect(((await res.json()) as { code: string }).code).toBe('UNAUTHORIZED');
+  });
+
+  test('reserves the slug, commits the workflow, dispatches it and returns workflow metadata', async () => {
+    const cookie = await cookieHeader();
+    const calls = installGithubMock();
+    const res = await importRequest(
+      {
+        owner: 'acme',
+        repo: 'site',
+        slug: 'acme-site',
+        branch: 'main',
+        installCommand: 'npm install',
+        buildCommand: 'npm run build',
+        outputDir: 'dist',
+        enablePreviews: true,
+      },
+      cookie
+    );
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      ok: boolean;
+      slug: string;
+      publicUrl: string;
+      workflowPath: string;
+      workflowUrl: string;
+      dispatched: boolean;
+      dispatchWarning?: string;
+      github: { fullName: string; branch: string; workflowPath: string; framework?: string };
+    };
+    expect(data.ok).toBe(true);
+    expect(data.slug).toBe('acme-site');
+    expect(data.publicUrl).toBe('https://cdn.example.com/sites/acme-site/index.html');
+    expect(data.workflowPath).toBe('.github/workflows/shipdrop.yml');
+    expect(data.workflowUrl).toBe(
+      'https://github.com/acme/site/blob/main/.github/workflows/shipdrop.yml'
+    );
+    expect(data.dispatched).toBe(true);
+    expect(data.dispatchWarning).toBeUndefined();
+    expect(data.github.fullName).toBe('acme/site');
+    expect(data.github.branch).toBe('main');
+    expect(data.github.workflowPath).toBe('.github/workflows/shipdrop.yml');
+
+    expect(mock.getObject('sites/acme-site/index.html')).toBeTruthy();
+    const manifest = JSON.parse(
+      new TextDecoder().decode(mock.getObject('sites/acme-site/_shipdrop.json')!.body)
+    );
+    expect(manifest.github.fullName).toBe('acme/site');
+    expect(manifest.github.enablePreviews).toBe(true);
+
+    const put = calls.find((c) => c.method === 'PUT');
+    expect(put).toBeTruthy();
+    const yaml = Buffer.from(String((put!.body as { content: string }).content), 'base64').toString('utf8');
+    expect(yaml).toContain('sites/acme-site/versions/');
+    expect(yaml).toContain('pull_request:');
+    expect(calls.some((c) => c.url.includes('/actions/workflows/shipdrop.yml/dispatches'))).toBe(true);
+  });
+
+  test('returns 409 REPO_ALREADY_IMPORTED for a duplicate repo unless allowDuplicateRepo is true', async () => {
+    const cookie = await cookieHeader();
+    installGithubMock();
+    const first = await importRequest({ owner: 'acme', repo: 'site', slug: 'first-site' }, cookie);
+    expect(first.status).toBe(200);
+
+    const duplicate = await importRequest({ owner: 'ACME', repo: 'Site', slug: 'second-site' }, cookie);
+    expect(duplicate.status).toBe(409);
+    const data = (await duplicate.json()) as {
+      ok: boolean;
+      code: string;
+      error: string;
+      existingSlug: string;
+    };
+    expect(data.ok).toBe(false);
+    expect(data.code).toBe('REPO_ALREADY_IMPORTED');
+    expect(data.existingSlug).toBe('first-site');
+    expect(data.error).toContain('first-site');
+
+    const allowed = await importRequest(
+      { owner: 'acme', repo: 'site', slug: 'second-site', allowDuplicateRepo: true },
+      cookie
+    );
+    expect(allowed.status).toBe(200);
+    const allowedData = (await allowed.json()) as { slug: string };
+    expect(allowedData.slug).toBe('second-site');
+  });
+
+  test('returns 409 SLUG_CONFLICT with suggestedSlug and resolves with autoResolveSlug', async () => {
+    const cookie = await cookieHeader();
+    installGithubMock();
+    mock.putObject('sites/taken/index.html', '<html>taken</html>', 'text/html');
+
+    const conflict = await importRequest({ owner: 'acme', repo: 'fresh', slug: 'taken' }, cookie);
+    expect(conflict.status).toBe(409);
+    const data = (await conflict.json()) as {
+      ok: boolean;
+      code: string;
+      error: string;
+      slug: string;
+      suggestedSlug: string;
+    };
+    expect(data.ok).toBe(false);
+    expect(data.code).toBe('SLUG_CONFLICT');
+    expect(data.slug).toBe('taken');
+    expect(data.suggestedSlug).toMatch(/^taken-[0-9a-f]{7}$/);
+
+    const resolved = await importRequest(
+      { owner: 'acme', repo: 'fresh', slug: 'taken', autoResolveSlug: true },
+      cookie
+    );
+    expect(resolved.status).toBe(200);
+    const resolvedData = (await resolved.json()) as { slug: string };
+    expect(resolvedData.slug).toMatch(/^taken-[0-9a-f]{7}$/);
+    expect(mock.getObject(`sites/${resolvedData.slug}/_shipdrop.json`)).toBeTruthy();
+  });
+
+  test('dispatch failure is non-fatal and reported as dispatchWarning', async () => {
+    const cookie = await cookieHeader();
+    installGithubMock({ dispatchFails: true });
+    const res = await importRequest(
+      { owner: 'acme', repo: 'site', slug: 'warn-site', branch: 'main' },
+      cookie
+    );
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      ok: boolean;
+      dispatched: boolean;
+      dispatchWarning?: string;
+    };
+    expect(data.ok).toBe(true);
+    expect(data.dispatched).toBe(false);
+    expect(data.dispatchWarning).toContain('dispatch failed');
+  });
+
+  test('triggerDispatch=false skips the dispatch call', async () => {
+    const cookie = await cookieHeader();
+    const calls = installGithubMock();
+    const res = await importRequest(
+      { owner: 'acme', repo: 'site', slug: 'no-dispatch', branch: 'main', triggerDispatch: false },
+      cookie
+    );
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as { ok: boolean; dispatched: boolean };
+    expect(data.ok).toBe(true);
+    expect(data.dispatched).toBe(false);
+    expect(calls.some((c) => c.url.includes('/dispatches'))).toBe(false);
   });
 });
