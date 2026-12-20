@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
 } from 'react';
 import type { SiteMeta, StorageConfigPayload } from '../db';
+import { WorkflowFallbackCard } from './WorkflowFallbackCard';
 
 interface GitHubSiteLink {
   owner: string;
@@ -80,14 +81,31 @@ interface ImportResult {
   slug: string;
   publicUrl: string;
   workflowPath: string;
-  workflowUrl: string;
+  workflowUrl?: string;
   dispatched: boolean;
   dispatchWarning?: string;
+  workflowCommitted?: boolean;
+  needsManualWorkflow?: boolean;
+  workflowReason?: string;
+  workflowYaml?: string;
+  oneClickAddUrl?: string;
+  branch?: string;
+  owner?: string;
+  repo?: string;
   github?: GitHubSiteLink;
   code?: string;
   error?: string;
   existingSlug?: string;
   suggestedSlug?: string;
+}
+
+interface ManualFallbackState {
+  owner: string;
+  repo: string;
+  branch: string;
+  workflowYaml: string;
+  oneClickAddUrl?: string;
+  reason?: string;
 }
 
 interface SlugCheckState {
@@ -224,6 +242,7 @@ export function ImportFromGitHubSection({
   const [dispatching, setDispatching] = useState(false);
   const [error, setError] = useState('');
   const [importResult, setImportResult] = useState<ImportResult | null>(null);
+  const [manualFallback, setManualFallback] = useState<ManualFallbackState | null>(null);
 
   const baseId = useId();
   const triggerId = `${baseId}-trigger`;
@@ -449,6 +468,7 @@ export function ImportFromGitHubSection({
     setServerExistingSlug('');
     setError('');
     setImportResult(null);
+    setManualFallback(null);
     setDetectError('');
     setSlugCheck({ status: 'idle' });
     setBranch(repo.defaultBranch || 'main');
@@ -532,6 +552,7 @@ export function ImportFromGitHubSection({
     setImporting(true);
     setError('');
     setImportResult(null);
+    setManualFallback(null);
     setServerExistingSlug('');
     try {
       const res = await fetch('/api/github/import', {
@@ -572,7 +593,49 @@ export function ImportFromGitHubSection({
             `Slug "${trimmedSlug}" is already taken. Use "${data.suggestedSlug}" or choose another slug.`
           );
         } else {
-          setError(data.error || `Import failed (HTTP ${res.status})`);
+          const message = data.error || `Import failed (HTTP ${res.status})`;
+          if (
+            data.needsManualWorkflow ||
+            /resource not accessible by integration/i.test(message)
+          ) {
+            const fallbackBranch =
+              branch.trim() || selectedRepo.defaultBranch || 'main';
+            let workflowYaml = data.workflowYaml || '';
+            if (!workflowYaml) {
+              try {
+                const previewRes = await fetch('/api/github/workflow/preview', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({
+                    slug: trimmedSlug,
+                    branch: fallbackBranch,
+                    installCommand,
+                    buildCommand,
+                    outputDir: outputDir.trim() || '.',
+                    enablePreviews,
+                    shipdropUrl: window.location.origin,
+                  }),
+                });
+                const preview = (await previewRes.json().catch(() => ({}))) as {
+                  yaml?: string;
+                };
+                workflowYaml = preview.yaml || '';
+              } catch {
+                workflowYaml = '';
+              }
+            }
+            setManualFallback({
+              owner: data.owner || selectedRepo.owner,
+              repo: data.repo || selectedRepo.name,
+              branch: data.branch || fallbackBranch,
+              workflowYaml,
+              oneClickAddUrl: data.oneClickAddUrl,
+              reason: data.workflowReason || message,
+            });
+            setError(message);
+          } else {
+            setError(message);
+          }
         }
         return;
       }
@@ -1177,6 +1240,24 @@ export function ImportFromGitHubSection({
             </div>
           )}
 
+          {manualFallback && (
+            <WorkflowFallbackCard
+              owner={manualFallback.owner}
+              repo={manualFallback.repo}
+              branch={manualFallback.branch}
+              workflowYaml={manualFallback.workflowYaml}
+              oneClickAddUrl={manualFallback.oneClickAddUrl}
+              reason={manualFallback.reason}
+              onVerified={(result) => {
+                toast(
+                  result.dispatched
+                    ? `Workflow verified and deployed on ${manualFallback.branch}`
+                    : 'Workflow found on GitHub'
+                );
+              }}
+            />
+          )}
+
           {importResult && (
             <div className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-3 text-xs text-emerald-100">
               <div className="flex flex-wrap items-center gap-2">
@@ -1208,23 +1289,54 @@ export function ImportFromGitHubSection({
                 </div>
                 <div className="break-all">
                   Workflow:{' '}
-                  <a
-                    href={importResult.workflowUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-emerald-100 underline decoration-emerald-400/60 underline-offset-2"
-                  >
-                    {importResult.workflowPath} ↗
-                  </a>
+                  {importResult.workflowUrl ? (
+                    <a
+                      href={importResult.workflowUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-emerald-100 underline decoration-emerald-400/60 underline-offset-2"
+                    >
+                      {importResult.workflowPath} ↗
+                    </a>
+                  ) : (
+                    <code className="rounded bg-emerald-500/15 px-1.5 py-0.5">
+                      {importResult.workflowPath || '.github/workflows/shipdrop.yml'}
+                    </code>
+                  )}
                 </div>
-                <div>
-                  {importResult.dispatched
-                    ? 'Workflow dispatched. The placeholder page updates when the build finishes.'
-                    : importResult.dispatchWarning
-                      ? `Workflow committed, but the first run was not started: ${importResult.dispatchWarning}`
-                      : 'Workflow committed. Push a commit or run it from the Actions tab.'}
-                </div>
+                {importResult.needsManualWorkflow ? null : (
+                  <div>
+                    {importResult.dispatched
+                      ? 'Workflow dispatched. The placeholder page updates when the build finishes.'
+                      : importResult.dispatchWarning
+                        ? `Workflow committed, but the first run was not started: ${importResult.dispatchWarning}`
+                        : 'Workflow committed. Push a commit or run it from the Actions tab.'}
+                  </div>
+                )}
               </div>
+              {importResult.needsManualWorkflow && importResult.workflowYaml ? (
+                <WorkflowFallbackCard
+                  owner={importResult.owner || selectedRepo?.owner || ''}
+                  repo={importResult.repo || selectedRepo?.name || ''}
+                  branch={
+                    importResult.branch ||
+                    importResult.github?.branch ||
+                    branch.trim() ||
+                    selectedRepo?.defaultBranch ||
+                    'main'
+                  }
+                  workflowYaml={importResult.workflowYaml}
+                  oneClickAddUrl={importResult.oneClickAddUrl}
+                  reason={importResult.workflowReason}
+                  onVerified={(result) => {
+                    toast(
+                      result.dispatched
+                        ? `Workflow verified and deployed on ${importResult.branch || branch.trim() || 'main'}`
+                        : 'Workflow found on GitHub'
+                    );
+                  }}
+                />
+              ) : null}
             </div>
           )}
         </div>

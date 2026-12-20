@@ -5,6 +5,76 @@ export type FetchLike = (
   init?: RequestInit
 ) => Promise<Response>;
 
+export class GithubApiError extends Error {
+  status: number;
+  workflowFile: boolean;
+
+  constructor(message: string, status: number, options: { workflowFile?: boolean } = {}) {
+    super(message);
+    this.name = 'GithubApiError';
+    this.status = status;
+    this.workflowFile = Boolean(options.workflowFile);
+  }
+}
+
+export function isWorkflowPermissionError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  if (
+    /resource not accessible by integration|refusing to allow.*workflow|workflow.*scope|not have permission/i.test(
+      message
+    )
+  ) {
+    return true;
+  }
+  if (error instanceof GithubApiError) {
+    if (error.status === 403) return true;
+    if (error.status === 404 && error.workflowFile) return true;
+  }
+  return false;
+}
+
+export function buildGitHubNewWorkflowUrl(input: {
+  owner: string;
+  repo: string;
+  branch: string;
+  workflowYaml: string;
+  commitMessage?: string;
+}): string {
+  return `https://github.com/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.repo)}/new/${encodeURIComponent(input.branch)}?filename=${encodeURIComponent('.github/workflows/shipdrop.yml')}&value=${encodeURIComponent(input.workflowYaml)}&message=${encodeURIComponent(input.commitMessage || 'chore: add ShipDrop deploy workflow')}`;
+}
+
+export async function checkWorkflowExists(
+  accessToken: string,
+  owner: string,
+  repo: string,
+  branch?: string,
+  fetchImpl: FetchLike = fetch as unknown as FetchLike
+): Promise<{ exists: true; sha: string; htmlUrl: string } | { exists: false }> {
+  const refQuery = branch ? `?ref=${encodeURIComponent(branch)}` : '';
+  const res = await fetchImpl(
+    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/.github/workflows/shipdrop.yml${refQuery}`,
+    { headers: ghHeaders(accessToken) }
+  );
+  if (res.status === 404) return { exists: false };
+  if (!res.ok) {
+    throw new GithubApiError(
+      `GitHub workflow status fetch failed: ${await readError(res)}`,
+      res.status,
+      { workflowFile: true }
+    );
+  }
+  let sha = '';
+  let htmlUrl = '';
+  try {
+    const data = (await res.json()) as { sha?: string; html_url?: string };
+    if (typeof data.sha === 'string') sha = data.sha;
+    if (typeof data.html_url === 'string') htmlUrl = data.html_url;
+  } catch {
+    // Metadata is best-effort.
+  }
+  return { exists: true, sha, htmlUrl };
+}
+
 /* ---------- Safe base64 helpers (Web standards only) ---------- */
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -841,7 +911,11 @@ export async function commitWorkflowFile(input: {
     body: JSON.stringify(body),
   });
   if (!res.ok) {
-    throw new Error(`GitHub workflow commit failed: ${await readError(res)}`);
+    throw new GithubApiError(
+      `GitHub workflow commit failed: ${await readError(res)}`,
+      res.status,
+      { workflowFile: true }
+    );
   }
   let sha: string | null = existingSha ?? null;
   try {

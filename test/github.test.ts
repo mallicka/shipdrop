@@ -2,6 +2,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { zipSync, strToU8 } from 'fflate';
 import { createApp } from '../src/app';
 import {
+  buildGitHubNewWorkflowUrl,
+  checkWorkflowExists,
   commitWorkflowFile,
   detectFramework,
   detectGithubRepo,
@@ -10,6 +12,8 @@ import {
   fetchGithubUser,
   generateShipDropWorkflow,
   getGithubRunLogs,
+  GithubApiError,
+  isWorkflowPermissionError,
   listGithubRepos,
   listGithubWorkflowRuns,
   readGithubSession,
@@ -810,6 +814,95 @@ describe('GitHub connection test endpoint', () => {
   });
 });
 
+describe('GitHub workflow fallback helpers', () => {
+  test('buildGitHubNewWorkflowUrl encodes owner, repo, branch, workflow path, yaml and message', () => {
+    const yaml = 'name: ShipDrop Deploy\non:\n  push:\n    branches:\n      - "main"\n';
+    const url = buildGitHubNewWorkflowUrl({
+      owner: 'acme',
+      repo: 'my site',
+      branch: 'feature/release',
+      workflowYaml: yaml,
+    });
+    expect(url).toBe(
+      'https://github.com/acme/my%20site/new/feature%2Frelease?filename=' +
+        encodeURIComponent('.github/workflows/shipdrop.yml') +
+        '&value=' +
+        encodeURIComponent(yaml) +
+        '&message=' +
+        encodeURIComponent('chore: add ShipDrop deploy workflow')
+    );
+    const custom = buildGitHubNewWorkflowUrl({
+      owner: 'acme',
+      repo: 'site',
+      branch: 'main',
+      workflowYaml: yaml,
+      commitMessage: 'Add CI workflow',
+    });
+    expect(custom).toContain('&message=Add%20CI%20workflow');
+  });
+
+  test('isWorkflowPermissionError detects 403, workflow PUT 404 and matching messages', async () => {
+    expect(isWorkflowPermissionError(new GithubApiError('Forbidden', 403))).toBe(true);
+    expect(
+      isWorkflowPermissionError(new Error('Resource not accessible by integration'))
+    ).toBe(true);
+    expect(
+      isWorkflowPermissionError(new Error('GitHub is refusing to allow a workflow file update'))
+    ).toBe(true);
+    expect(isWorkflowPermissionError(new Error('Token is missing workflow scope'))).toBe(true);
+    expect(isWorkflowPermissionError(new Error('You do not have permission to do that'))).toBe(true);
+    expect(isWorkflowPermissionError(new GithubApiError('Not Found', 404))).toBe(false);
+    expect(isWorkflowPermissionError(new Error('network timeout'))).toBe(false);
+
+    const fetchImpl: FetchLike = async (_url, init) => {
+      if (init?.method === 'PUT') {
+        return jsonResponse({ message: 'Not Found' }, 404);
+      }
+      return jsonResponse({ message: 'Not Found' }, 404);
+    };
+    let caught: unknown;
+    try {
+      await commitWorkflowFile({
+        accessToken: 'tok',
+        owner: 'acme',
+        repo: 'site',
+        branch: 'main',
+        yaml: 'name: ShipDrop Deploy\n',
+        fetchImpl,
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(GithubApiError);
+    expect(isWorkflowPermissionError(caught)).toBe(true);
+  });
+
+  test('checkWorkflowExists reads the workflow file and handles 404', async () => {
+    const urls: string[] = [];
+    const found: FetchLike = async (url) => {
+      urls.push(String(url));
+      return jsonResponse({
+        sha: 'abc123',
+        html_url: 'https://github.com/acme/site/blob/main/.github/workflows/shipdrop.yml',
+      });
+    };
+    const exists = await checkWorkflowExists('tok', 'acme', 'site', 'main', found);
+    expect(exists).toEqual({
+      exists: true,
+      sha: 'abc123',
+      htmlUrl: 'https://github.com/acme/site/blob/main/.github/workflows/shipdrop.yml',
+    });
+    expect(urls[0]).toBe(
+      'https://api.github.com/repos/acme/site/contents/.github/workflows/shipdrop.yml?ref=main'
+    );
+
+    const missing: FetchLike = async () => jsonResponse({ message: 'Not Found' }, 404);
+    expect(await checkWorkflowExists('tok', 'acme', 'site', 'main', missing)).toEqual({
+      exists: false,
+    });
+  });
+});
+
 describe('POST /api/github/import', () => {
   const originalFetch = globalThis.fetch;
   let mock: MockS3Server;
@@ -848,7 +941,7 @@ describe('POST /api/github/import', () => {
     return `shipdrop_gh_session=${token}`;
   }
 
-  function installGithubMock(options: { dispatchFails?: boolean } = {}) {
+  function installGithubMock(options: { dispatchFails?: boolean; workflowForbidden?: boolean } = {}) {
     const calls: Array<{ url: string; method: string; body?: unknown }> = [];
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
@@ -856,6 +949,9 @@ describe('POST /api/github/import', () => {
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
       calls.push({ url, method, body });
       if (method === 'PUT' && url.includes('/contents/.github/workflows/shipdrop.yml')) {
+        if (options.workflowForbidden) {
+          return jsonResponse({ message: 'Resource not accessible by integration' }, 403);
+        }
         return jsonResponse({ content: { sha: 'new-sha' } }, 201);
       }
       if (url.includes('/contents/.github/workflows/shipdrop.yml') && method === 'GET') {
@@ -1057,5 +1153,215 @@ describe('POST /api/github/import', () => {
     expect(data.ok).toBe(true);
     expect(data.dispatched).toBe(false);
     expect(calls.some((c) => c.url.includes('/dispatches'))).toBe(false);
+  });
+
+  test('workflow permission error still registers the site and returns a manual workflow fallback', async () => {
+    const cookie = await cookieHeader();
+    const calls = installGithubMock({ workflowForbidden: true });
+    const res = await importRequest(
+      { owner: 'acme', repo: 'site', slug: 'manual-site', branch: 'main' },
+      cookie
+    );
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      ok: boolean;
+      slug: string;
+      publicUrl: string;
+      workflowCommitted: boolean;
+      needsManualWorkflow: boolean;
+      workflowReason: string;
+      workflowPath: string;
+      workflowYaml: string;
+      oneClickAddUrl: string;
+      branch: string;
+      owner: string;
+      repo: string;
+      dispatched: boolean;
+      github: { fullName: string };
+    };
+    expect(data.ok).toBe(true);
+    expect(data.slug).toBe('manual-site');
+    expect(data.publicUrl).toBe('https://cdn.example.com/sites/manual-site/index.html');
+    expect(data.workflowCommitted).toBe(false);
+    expect(data.needsManualWorkflow).toBe(true);
+    expect(data.workflowReason).toContain('Resource not accessible by integration');
+    expect(data.workflowPath).toBe('.github/workflows/shipdrop.yml');
+    expect(data.workflowYaml).toContain('name: ShipDrop Deploy');
+    expect(data.oneClickAddUrl).toBe(
+      buildGitHubNewWorkflowUrl({
+        owner: 'acme',
+        repo: 'site',
+        branch: 'main',
+        workflowYaml: data.workflowYaml,
+      })
+    );
+    expect(data.branch).toBe('main');
+    expect(data.owner).toBe('acme');
+    expect(data.repo).toBe('site');
+    expect(data.dispatched).toBe(false);
+    expect(data.github.fullName).toBe('acme/site');
+    expect(mock.getObject('sites/manual-site/_shipdrop.json')).toBeTruthy();
+    expect(calls.some((c) => c.url.includes('/dispatches'))).toBe(false);
+  });
+});
+
+describe('GitHub workflow fallback endpoints', () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  async function cookieValue(): Promise<string> {
+    const token = await sealGithubSession(SECRET, {
+      accessToken: 'gho_fallback',
+      user: { login: 'octocat', name: 'Octo', avatarUrl: '' },
+    });
+    return `shipdrop_gh_session=${token}`;
+  }
+
+  test('POST /workflow returns structured fallback on 403 permission errors', async () => {
+    const cookie = await cookieValue();
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'PUT' && url.includes('/contents/.github/workflows/shipdrop.yml')) {
+        return jsonResponse({ message: 'Resource not accessible by integration' }, 403);
+      }
+      return jsonResponse({ message: 'Not Found' }, 404);
+    }) as typeof fetch;
+    const app = createApp();
+    const yaml = 'name: ShipDrop Deploy\non: [push]\n';
+    const res = await app.request(
+      '/api/github/repos/acme/site/workflow',
+      {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ branch: 'release', yaml }),
+      },
+      makeEnv()
+    );
+    expect(res.status).toBe(403);
+    const data = (await res.json()) as {
+      ok: boolean;
+      code: string;
+      needsManualWorkflow: boolean;
+      error: string;
+      workflowPath: string;
+      workflowYaml: string;
+      oneClickAddUrl: string;
+      branch: string;
+    };
+    expect(data.ok).toBe(false);
+    expect(data.code).toBe('WORKFLOW_PERMISSION_REQUIRED');
+    expect(data.needsManualWorkflow).toBe(true);
+    expect(data.error).toContain('Resource not accessible by integration');
+    expect(data.workflowPath).toBe('.github/workflows/shipdrop.yml');
+    expect(data.workflowYaml).toBe(yaml);
+    expect(data.oneClickAddUrl).toBe(
+      buildGitHubNewWorkflowUrl({
+        owner: 'acme',
+        repo: 'site',
+        branch: 'release',
+        workflowYaml: yaml,
+      })
+    );
+    expect(data.branch).toBe('release');
+  });
+
+  test('GET /workflow-status and POST /verify-and-deploy check the file and dispatch when present', async () => {
+    const cookie = await cookieValue();
+    let fileExists = false;
+    let dispatchFails = false;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'POST' && url.includes('/actions/workflows/shipdrop.yml/dispatches')) {
+        if (dispatchFails) {
+          return jsonResponse({ message: 'Workflow does not have workflow_dispatch trigger' }, 422);
+        }
+        return new Response(null, { status: 204 });
+      }
+      if (url.includes('/contents/.github/workflows/shipdrop.yml')) {
+        if (!fileExists) return jsonResponse({ message: 'Not Found' }, 404);
+        return jsonResponse({
+          sha: 'abc123',
+          html_url: 'https://github.com/acme/site/blob/main/.github/workflows/shipdrop.yml',
+        });
+      }
+      return jsonResponse({ message: 'Not Found' }, 404);
+    }) as typeof fetch;
+    const app = createApp();
+    const env = makeEnv();
+
+    const statusMissing = await app.request(
+      '/api/github/repos/acme/site/workflow-status?branch=main',
+      { headers: { cookie } },
+      env
+    );
+    expect(statusMissing.status).toBe(200);
+    expect(await statusMissing.json()).toEqual({ ok: true, exists: false });
+
+    const verifyMissing = await app.request(
+      '/api/github/repos/acme/site/verify-and-deploy',
+      {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ branch: 'main' }),
+      },
+      env
+    );
+    expect(verifyMissing.status).toBe(404);
+    const missingData = (await verifyMissing.json()) as { ok: boolean; exists: boolean; error: string };
+    expect(missingData.ok).toBe(false);
+    expect(missingData.exists).toBe(false);
+    expect(missingData.error).toBe(
+      'Workflow file .github/workflows/shipdrop.yml not found on branch main yet. Click Add Workflow on GitHub and commit it first.'
+    );
+
+    fileExists = true;
+    const statusFound = await app.request(
+      '/api/github/repos/acme/site/workflow-status?branch=main',
+      { headers: { cookie } },
+      env
+    );
+    expect(statusFound.status).toBe(200);
+    expect(await statusFound.json()).toEqual({
+      ok: true,
+      exists: true,
+      htmlUrl: 'https://github.com/acme/site/blob/main/.github/workflows/shipdrop.yml',
+    });
+
+    const verified = await app.request(
+      '/api/github/repos/acme/site/verify-and-deploy',
+      {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ branch: 'main' }),
+      },
+      env
+    );
+    expect(verified.status).toBe(200);
+    expect(await verified.json()).toEqual({ ok: true, exists: true, dispatched: true });
+
+    dispatchFails = true;
+    const warned = await app.request(
+      '/api/github/repos/acme/site/verify-and-deploy',
+      {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ branch: 'main' }),
+      },
+      env
+    );
+    expect(warned.status).toBe(200);
+    const warnedData = (await warned.json()) as {
+      ok: boolean;
+      exists: boolean;
+      dispatched: boolean;
+      dispatchWarning?: string;
+    };
+    expect(warnedData.ok).toBe(true);
+    expect(warnedData.exists).toBe(true);
+    expect(warnedData.dispatched).toBe(false);
+    expect(warnedData.dispatchWarning).toBeTruthy();
   });
 });

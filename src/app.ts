@@ -24,6 +24,8 @@ import {
   VersionNotFoundError,
 } from './lib/s3.js';
 import {
+  buildGitHubNewWorkflowUrl,
+  checkWorkflowExists,
   commitWorkflowFile,
   detectGithubRepo,
   dispatchGithubWorkflow,
@@ -31,6 +33,7 @@ import {
   fetchGithubUser,
   generateShipDropWorkflow,
   getGithubRunLogs,
+  isWorkflowPermissionError,
   listGithubRepos,
   listGithubWorkflowRuns,
   readGithubSession,
@@ -38,6 +41,18 @@ import {
   testGithubConnection,
   type GithubSessionPayload,
 } from './lib/github.js';
+import {
+  buildLlmsTxt,
+  buildRobotsTxt,
+  buildSitemapXml,
+  injectSeoMetadata,
+} from './lib/seo.js';
+import {
+  APPLE_TOUCH_ICON_PNG_BASE64,
+  FAVICON_SVG,
+  OG_IMAGE_PNG_BASE64,
+  decodeBase64Bytes,
+} from './og-assets.generated.js';
 import { handleSiteProxy } from './lib/site-proxy.js';
 import {
   generateSlug,
@@ -371,8 +386,10 @@ function githubOAuthSecret(env: RuntimeEnv): string {
 export function createApp() {
   const app = new Hono<AppBindings>();
 
+  const requestOrigin = (c: AppContext): string => new URL(c.req.url).origin;
+
   app.get('/', (c) => {
-    return c.html(UI_HTML);
+    return c.html(injectSeoMetadata(UI_HTML, requestOrigin(c)));
   });
 
   app.get('/health', (c) => {
@@ -380,6 +397,64 @@ export function createApp() {
       ok: true,
       service: 'shipdrop',
       timestamp: new Date().toISOString(),
+    });
+  });
+
+  /* ---------- Public SEO, AEO and brand assets ---------- */
+
+  app.get('/robots.txt', (c) => {
+    return new Response(buildRobotsTxt(requestOrigin(c)), {
+      status: 200,
+      headers: { 'content-type': 'text/plain; charset=utf-8' },
+    });
+  });
+
+  app.get('/sitemap.xml', (c) => {
+    return new Response(buildSitemapXml(requestOrigin(c)), {
+      status: 200,
+      headers: { 'content-type': 'application/xml; charset=utf-8' },
+    });
+  });
+
+  app.get('/llms.txt', (c) => {
+    return new Response(buildLlmsTxt(requestOrigin(c)), {
+      status: 200,
+      headers: { 'content-type': 'text/plain; charset=utf-8' },
+    });
+  });
+
+  const brandAssetHeaders = {
+    'cache-control': 'public, max-age=86400',
+  };
+
+  app.get('/favicon.svg', (c) => {
+    return new Response(FAVICON_SVG, {
+      status: 200,
+      headers: { 'content-type': 'image/svg+xml', ...brandAssetHeaders },
+    });
+  });
+
+  app.get('/favicon.ico', () => {
+    const bytes = decodeBase64Bytes(APPLE_TOUCH_ICON_PNG_BASE64);
+    return new Response(bytes, {
+      status: 200,
+      headers: { 'content-type': 'image/png', ...brandAssetHeaders },
+    });
+  });
+
+  app.get('/apple-touch-icon.png', () => {
+    const bytes = decodeBase64Bytes(APPLE_TOUCH_ICON_PNG_BASE64);
+    return new Response(bytes, {
+      status: 200,
+      headers: { 'content-type': 'image/png', ...brandAssetHeaders },
+    });
+  });
+
+  app.get('/og-image.png', () => {
+    const bytes = decodeBase64Bytes(OG_IMAGE_PNG_BASE64);
+    return new Response(bytes, {
+      status: 200,
+      headers: { 'content-type': 'image/png', ...brandAssetHeaders },
     });
   });
 
@@ -1373,13 +1448,46 @@ export function createApp() {
         enablePreviews,
         shipdropUrl,
       });
-      const committed = await commitWorkflowFile({
-        accessToken: session.accessToken,
-        owner,
-        repo,
-        branch,
-        yaml: workflow.yaml,
-      });
+      let committed: Awaited<ReturnType<typeof commitWorkflowFile>>;
+      try {
+        committed = await commitWorkflowFile({
+          accessToken: session.accessToken,
+          owner,
+          repo,
+          branch,
+          yaml: workflow.yaml,
+        });
+      } catch (error) {
+        if (isWorkflowPermissionError(error)) {
+          const workflowReason =
+            error instanceof Error ? error.message : String(error);
+          return jsonResponse(
+            {
+              ok: true,
+              slug: registered.slug,
+              publicUrl: registered.publicUrl,
+              workflowCommitted: false,
+              needsManualWorkflow: true,
+              workflowReason,
+              workflowPath,
+              workflowYaml: workflow.yaml,
+              oneClickAddUrl: buildGitHubNewWorkflowUrl({
+                owner,
+                repo,
+                branch,
+                workflowYaml: workflow.yaml,
+              }),
+              branch,
+              owner,
+              repo,
+              dispatched: false,
+              github: registered.github,
+            },
+            200
+          );
+        }
+        throw error;
+      }
 
       let dispatched = false;
       let dispatchWarning: string | undefined;
@@ -1488,14 +1596,117 @@ export function createApp() {
             typeof body.shipdropUrl === 'string' ? body.shipdropUrl : undefined,
         }).yaml;
       }
-      const result = await commitWorkflowFile({
-        accessToken: session.accessToken,
+      let result: Awaited<ReturnType<typeof commitWorkflowFile>>;
+      try {
+        result = await commitWorkflowFile({
+          accessToken: session.accessToken,
+          owner,
+          repo,
+          branch,
+          yaml,
+        });
+      } catch (error) {
+        if (isWorkflowPermissionError(error)) {
+          const message = error instanceof Error ? error.message : String(error);
+          const fallbackBranch = branch || 'main';
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'WORKFLOW_PERMISSION_REQUIRED',
+              needsManualWorkflow: true,
+              error: message,
+              workflowPath: '.github/workflows/shipdrop.yml',
+              workflowYaml: yaml,
+              oneClickAddUrl: buildGitHubNewWorkflowUrl({
+                owner,
+                repo,
+                branch: fallbackBranch,
+                workflowYaml: yaml,
+              }),
+              branch: fallbackBranch,
+            },
+            403
+          );
+        }
+        throw error;
+      }
+      return jsonResponse(result as unknown as JsonObject, 200);
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      return githubErrorResponse(error);
+    }
+  });
+
+  app.get('/api/github/repos/:owner/:repo/workflow-status', async (c) => {
+    const session = await requireGithubSession(c);
+    if (session instanceof Response) return session;
+    try {
+      const branch = new URL(c.req.url).searchParams.get('branch') || undefined;
+      const status = await checkWorkflowExists(
+        session.accessToken,
+        c.req.param('owner') ?? '',
+        c.req.param('repo') ?? '',
+        branch
+      );
+      return jsonResponse(
+        status.exists
+          ? { ok: true, exists: true, ...(status.htmlUrl ? { htmlUrl: status.htmlUrl } : {}) }
+          : { ok: true, exists: false },
+        200
+      );
+    } catch (error) {
+      return githubErrorResponse(error);
+    }
+  });
+
+  app.post('/api/github/repos/:owner/:repo/verify-and-deploy', async (c) => {
+    const session = await requireGithubSession(c);
+    if (session instanceof Response) return session;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const owner = c.req.param('owner') ?? '';
+      const repo = c.req.param('repo') ?? '';
+      const branch =
+        typeof body.branch === 'string' && body.branch.trim()
+          ? body.branch.trim()
+          : 'main';
+      const status = await checkWorkflowExists(
+        session.accessToken,
         owner,
         repo,
-        branch,
-        yaml,
-      });
-      return jsonResponse(result as unknown as JsonObject, 200);
+        branch
+      );
+      if (!status.exists) {
+        return jsonResponse(
+          {
+            ok: false,
+            exists: false,
+            error: `Workflow file .github/workflows/shipdrop.yml not found on branch ${branch} yet. Click Add Workflow on GitHub and commit it first.`,
+          },
+          404
+        );
+      }
+      try {
+        await dispatchGithubWorkflow({
+          accessToken: session.accessToken,
+          owner,
+          repo,
+          branch,
+        });
+        return jsonResponse({ ok: true, exists: true, dispatched: true }, 200);
+      } catch (error) {
+        const dispatchWarning =
+          error instanceof Error ? error.message : String(error);
+        return jsonResponse(
+          {
+            ok: true,
+            exists: true,
+            dispatched: false,
+            dispatchWarning,
+          },
+          200
+        );
+      }
     } catch (error) {
       if (error instanceof StorageConfigError) return jsonError(error.message, 400);
       return githubErrorResponse(error);

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { db, type SiteMeta, type StorageConfigPayload } from '../db';
+import { WorkflowFallbackCard } from './WorkflowFallbackCard';
 
 interface GitHubTabProps {
   slug: string;
@@ -107,6 +108,14 @@ export function GitHubTab({ slug, meta, updateMeta, toast }: GitHubTabProps) {
   const [outputDir, setOutputDir] = useState(meta.outputDir || '.');
   const [enablePreviews, setEnablePreviews] = useState(meta.enablePreviews !== false);
   const [workflow, setWorkflow] = useState<WorkflowPreview | null>(null);
+  const [manualWorkflow, setManualWorkflow] = useState<{
+    owner: string;
+    repo: string;
+    branch: string;
+    workflowYaml: string;
+    oneClickAddUrl?: string;
+    reason?: string;
+  } | null>(null);
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string>('');
   const [runLogs, setRunLogs] = useState<RunLogs | null>(null);
@@ -254,6 +263,7 @@ export function GitHubTab({ slug, meta, updateMeta, toast }: GitHubTabProps) {
       return;
     }
     setBusy('commit');
+    setManualWorkflow(null);
     try {
       const res = await fetch(
         `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/workflow`,
@@ -272,7 +282,65 @@ export function GitHubTab({ slug, meta, updateMeta, toast }: GitHubTabProps) {
           }),
         }
       );
-      const data = await readJson<{ path: string; updated?: boolean; branch?: string }>(res);
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        path?: string;
+        updated?: boolean;
+        branch?: string;
+        error?: string;
+        code?: string;
+        needsManualWorkflow?: boolean;
+        workflowPath?: string;
+        workflowYaml?: string;
+        oneClickAddUrl?: string;
+      };
+      if (!res.ok || data.ok === false) {
+        const message = data.error || `Request failed (HTTP ${res.status})`;
+        if (
+          data.needsManualWorkflow ||
+          /resource not accessible by integration/i.test(message)
+        ) {
+          const fallbackBranch = data.branch || branch.trim() || 'main';
+          let workflowYaml = data.workflowYaml || workflow?.yaml || '';
+          if (!workflowYaml) {
+            try {
+              const previewRes = await fetch('/api/github/workflow/preview', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  slug,
+                  branch: fallbackBranch,
+                  installCommand,
+                  buildCommand,
+                  outputDir,
+                  enablePreviews,
+                  shipdropUrl: window.location.origin,
+                }),
+              });
+              const preview = (await previewRes.json().catch(() => ({}))) as {
+                yaml?: string;
+              };
+              workflowYaml = preview.yaml || '';
+            } catch {
+              workflowYaml = '';
+            }
+          }
+          setManualWorkflow({
+            owner,
+            repo,
+            branch: fallbackBranch,
+            workflowYaml,
+            oneClickAddUrl: data.oneClickAddUrl,
+            reason: message,
+          });
+          setMsg(
+            'GitHub requires manual confirmation to add the workflow file. Use the card below.',
+            'info'
+          );
+          return;
+        }
+        throw new Error(message);
+      }
       setMsg(
         `${data.updated ? 'Updated' : 'Committed'} ${data.path} on ${data.branch || branch || 'main'}.`,
         'ok'
@@ -529,6 +597,36 @@ export function GitHubTab({ slug, meta, updateMeta, toast }: GitHubTabProps) {
           {busy === 'dispatch' ? 'Dispatching…' : 'Deploy Now'}
         </button>
       </div>
+
+      {manualWorkflow && (
+        <WorkflowFallbackCard
+          owner={manualWorkflow.owner}
+          repo={manualWorkflow.repo}
+          branch={manualWorkflow.branch}
+          workflowYaml={manualWorkflow.workflowYaml}
+          oneClickAddUrl={manualWorkflow.oneClickAddUrl}
+          reason={manualWorkflow.reason}
+          onVerified={(result) => {
+            if (result.dispatched) {
+              setMsg(
+                `Workflow verified and deploy started on ${manualWorkflow.branch}.`,
+                'ok'
+              );
+              toast('Workflow verified and dispatched');
+              setTimeout(() => {
+                void loadRuns();
+              }, 1200);
+            } else {
+              setMsg(
+                `Workflow found on ${manualWorkflow.branch}, but dispatch did not start yet: ${
+                  result.dispatchWarning || 'GitHub is still indexing it. Try Deploy Now in a moment.'
+                }`,
+                'info'
+              );
+            }
+          }}
+        />
+      )}
 
       {workflow && (
         <>
