@@ -1,0 +1,904 @@
+import { unzipSync } from 'fflate';
+
+export type FetchLike = (
+  input: string | URL | Request,
+  init?: RequestInit
+) => Promise<Response>;
+
+/* ---------- Safe base64 helpers (Web standards only) ---------- */
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+function base64ToBytes(value: string): Uint8Array {
+  const binary = atob(value.replace(/\s+/g, ''));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  return bytesToBase64(bytes)
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+function base64UrlToBytes(value: string): Uint8Array {
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+  return base64ToBytes(padded);
+}
+
+function utf8ToBase64(text: string): string {
+  return bytesToBase64(new TextEncoder().encode(text));
+}
+
+function base64ToUtf8(value: string): string {
+  return new TextDecoder().decode(base64ToBytes(value));
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+/* ---------- Stateless GitHub OAuth session cookie ---------- */
+
+export interface GithubUser {
+  login: string;
+  name: string;
+  avatarUrl: string;
+}
+
+export interface GithubSessionPayload {
+  accessToken: string;
+  user: GithubUser;
+}
+
+const GH_SESSION_AAD = 'shipdrop-gh-session-v1';
+
+async function importSessionKey(secret: string): Promise<CryptoKey> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(`shipdrop-gh-session-key:${secret}`)
+  );
+  return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, [
+    'encrypt',
+    'decrypt',
+  ]);
+}
+
+export async function sealGithubSession(
+  secret: string,
+  payload: GithubSessionPayload
+): Promise<string> {
+  const key = await importSessionKey(secret);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = new TextEncoder().encode(GH_SESSION_AAD);
+  const ciphertext = await crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: toArrayBuffer(iv),
+      additionalData: toArrayBuffer(aad),
+    },
+    key,
+    toArrayBuffer(new TextEncoder().encode(JSON.stringify(payload)))
+  );
+  return `v1.${bytesToBase64Url(iv)}.${bytesToBase64Url(new Uint8Array(ciphertext))}`;
+}
+
+export async function readGithubSession(
+  secret: string,
+  token: string | undefined | null
+): Promise<GithubSessionPayload | null> {
+  if (!token) return null;
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3 || parts[0] !== 'v1') return null;
+    const iv = base64UrlToBytes(parts[1]);
+    const ciphertext = base64UrlToBytes(parts[2]);
+    if (iv.length !== 12 || ciphertext.length === 0) return null;
+    const key = await importSessionKey(secret);
+    const aad = new TextEncoder().encode(GH_SESSION_AAD);
+    const plain = await crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: toArrayBuffer(iv),
+        additionalData: toArrayBuffer(aad),
+      },
+      key,
+      toArrayBuffer(ciphertext)
+    );
+    const parsed = JSON.parse(new TextDecoder().decode(plain)) as Partial<GithubSessionPayload>;
+    if (
+      !parsed ||
+      typeof parsed.accessToken !== 'string' ||
+      !parsed.accessToken ||
+      !parsed.user ||
+      typeof parsed.user.login !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      accessToken: parsed.accessToken,
+      user: {
+        login: parsed.user.login,
+        name: typeof parsed.user.name === 'string' ? parsed.user.name : parsed.user.login,
+        avatarUrl: typeof parsed.user.avatarUrl === 'string' ? parsed.user.avatarUrl : '',
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+/* ---------- Framework auto-detection ---------- */
+
+export type FrameworkId =
+  | 'nextjs'
+  | 'astro'
+  | 'sveltekit'
+  | 'nuxt'
+  | 'cra'
+  | 'vite'
+  | 'static';
+
+export type PackageManagerId = 'bun' | 'pnpm' | 'yarn' | 'npm';
+
+export interface FrameworkDetection {
+  framework: FrameworkId;
+  label: string;
+  packageManager: PackageManagerId;
+  installCommand: string;
+  buildCommand: string;
+  outputDir: string;
+  notes: string[];
+}
+
+export function detectPackageManager(rootFiles: string[]): PackageManagerId {
+  const names = new Set(
+    rootFiles.map((file) => file.replace(/\\/g, '/').split('/').pop() || file)
+  );
+  if (names.has('bun.lock') || names.has('bun.lockb')) return 'bun';
+  if (names.has('pnpm-lock.yaml')) return 'pnpm';
+  if (names.has('yarn.lock')) return 'yarn';
+  return 'npm';
+}
+
+function dependencyNames(
+  pkgJson: Record<string, unknown> | null
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!pkgJson || typeof pkgJson !== 'object') return result;
+  for (const field of ['dependencies', 'devDependencies', 'peerDependencies']) {
+    const section = pkgJson[field];
+    if (section && typeof section === 'object' && !Array.isArray(section)) {
+      for (const [name, version] of Object.entries(section as Record<string, unknown>)) {
+        result[name] = typeof version === 'string' ? version : String(version);
+      }
+    }
+  }
+  return result;
+}
+
+function rootFileNames(rootFiles: string[]): string[] {
+  return rootFiles.map((file) => (file.replace(/\\/g, '/').split('/').pop() || file).toLowerCase());
+}
+
+export function detectFramework(
+  pkgJson: Record<string, unknown> | null,
+  rootFiles: string[]
+): FrameworkDetection {
+  const files = rootFileNames(rootFiles);
+  const deps = dependencyNames(pkgJson);
+  const hasDep = (name: string) => Object.prototype.hasOwnProperty.call(deps, name);
+  const hasFile = (prefix: string) => files.some((f) => f.startsWith(prefix));
+  const packageManager = detectPackageManager(rootFiles);
+  const installCommand = `${packageManager} install`;
+  const buildCommand =
+    packageManager === 'npm' ? 'npm run build' : `${packageManager} run build`;
+
+  if (hasDep('next') || hasFile('next.config')) {
+    return {
+      framework: 'nextjs',
+      label: 'Next.js (Static Export)',
+      packageManager,
+      installCommand,
+      buildCommand,
+      outputDir: 'out',
+      notes: [
+        'Set output: "export" in next.config.js so the static site is written to out/.',
+        'Disable server-only features such as API routes and dynamic ISR.',
+      ],
+    };
+  }
+  if (hasDep('astro') || hasFile('astro.config')) {
+    return {
+      framework: 'astro',
+      label: 'Astro',
+      packageManager,
+      installCommand,
+      buildCommand,
+      outputDir: 'dist',
+      notes: ['Astro writes the static build to dist/ by default.'],
+    };
+  }
+  if (hasDep('@sveltejs/kit') || hasFile('svelte.config')) {
+    return {
+      framework: 'sveltekit',
+      label: 'SvelteKit',
+      packageManager,
+      installCommand,
+      buildCommand,
+      outputDir: 'build',
+      notes: ['Use adapter-static so SvelteKit writes the static build to build/.'],
+    };
+  }
+  if (hasDep('nuxt') || hasFile('nuxt.config')) {
+    return {
+      framework: 'nuxt',
+      label: 'Nuxt (Static)',
+      packageManager,
+      installCommand,
+      buildCommand:
+        packageManager === 'npm' ? 'npx nuxt generate' : `${packageManager} run generate`,
+      outputDir: '.output/public',
+      notes: ['Nuxt static generation writes public files to .output/public.'],
+    };
+  }
+  if (hasDep('react-scripts')) {
+    return {
+      framework: 'cra',
+      label: 'Create React App',
+      packageManager,
+      installCommand,
+      buildCommand,
+      outputDir: 'build',
+      notes: ['Create React App writes the production build to build/.'],
+    };
+  }
+  if (hasDep('vite') || hasFile('vite.config')) {
+    return {
+      framework: 'vite',
+      label: 'Vite',
+      packageManager,
+      installCommand,
+      buildCommand,
+      outputDir: 'dist',
+      notes: ['Vite writes the production build to dist/ by default.'],
+    };
+  }
+  return {
+    framework: 'static',
+    label: 'Static HTML',
+    packageManager,
+    installCommand: '',
+    buildCommand: '',
+    outputDir: '.',
+    notes: ['No framework detected. Files are deployed directly from the repository root.'],
+  };
+}
+
+/* ---------- GitHub Actions workflow generator ---------- */
+
+export interface WorkflowOptions {
+  slug: string;
+  branch: string;
+  installCommand: string;
+  buildCommand: string;
+  outputDir: string;
+  enablePreviews: boolean;
+  shipdropUrl?: string;
+}
+
+export interface RequiredSecret {
+  name: string;
+  description: string;
+}
+
+export interface GeneratedWorkflow {
+  path: string;
+  yaml: string;
+  requiredSecrets: RequiredSecret[];
+}
+
+function yamlQuote(value: string): string {
+  return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+export function generateShipDropWorkflow(opts: WorkflowOptions): GeneratedWorkflow {
+  const slug = opts.slug;
+  const branch = opts.branch || 'main';
+  const installCommand = opts.installCommand || '';
+  const buildCommand = opts.buildCommand || '';
+  const outputDir = opts.outputDir || '.';
+  const enablePreviews = Boolean(opts.enablePreviews);
+  const shipdropUrl = (opts.shipdropUrl || 'https://shipdrop.cliniqx.ai').replace(/\/+$/, '');
+  const needsBun = /\bbun\b/.test(installCommand) || /\bbun\b/.test(buildCommand);
+  const nodeVersion = needsBun ? '22' : '22';
+
+  const lines: string[] = [];
+  lines.push('name: ShipDrop Deploy');
+  lines.push('on:');
+  lines.push('  push:');
+  lines.push('    branches:');
+  lines.push(`      - ${yamlQuote(branch)}`);
+  lines.push('  workflow_dispatch:');
+  if (enablePreviews) lines.push('  pull_request:');
+  lines.push('permissions:');
+  lines.push('  contents: read');
+  lines.push('  pull-requests: write');
+  lines.push('jobs:');
+  lines.push('  deploy:');
+  lines.push('    runs-on: ubuntu-latest');
+  lines.push('    steps:');
+  lines.push('      - name: Checkout');
+  lines.push('        uses: actions/checkout@v4');
+  lines.push('      - name: Setup Node.js');
+  lines.push('        uses: actions/setup-node@v4');
+  lines.push('        with:');
+  lines.push(`          node-version: ${yamlQuote(nodeVersion)}`);
+  if (needsBun) {
+    lines.push('      - name: Setup Bun');
+    lines.push('        uses: oven-sh/setup-bun@v2');
+    lines.push('        with:');
+    lines.push("          bun-version: latest");
+  }
+  if (installCommand.trim()) {
+    lines.push('      - name: Install dependencies');
+    lines.push(`        run: ${yamlQuote(installCommand)}`);
+  }
+  if (buildCommand.trim()) {
+    lines.push('      - name: Build');
+    lines.push(`        run: ${yamlQuote(buildCommand)}`);
+  }
+  lines.push('      - name: Configure AWS credentials');
+  lines.push('        uses: aws-actions/configure-aws-credentials@v4');
+  lines.push('        with:');
+  lines.push('          aws-access-key-id: ${{ secrets.SHIPDROP_S3_ACCESS_KEY_ID }}');
+  lines.push('          aws-secret-access-key: ${{ secrets.SHIPDROP_S3_SECRET_ACCESS_KEY }}');
+  lines.push('          aws-region: ${{ secrets.SHIPDROP_S3_REGION }}');
+  lines.push('      - name: Deploy version and live site');
+  lines.push("        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'");
+  lines.push('        env:');
+  lines.push('          SHIPDROP_S3_ENDPOINT: ${{ secrets.SHIPDROP_S3_ENDPOINT }}');
+  lines.push('          SHIPDROP_S3_BUCKET: ${{ secrets.SHIPDROP_S3_BUCKET }}');
+  lines.push('        run: |');
+  lines.push(`          aws s3 sync ${yamlQuote(outputDir)} "s3://$SHIPDROP_S3_BUCKET/sites/${slug}/versions/v-\${{ github.run_number }}-\${{ github.sha }}/" --endpoint-url "$SHIPDROP_S3_ENDPOINT"`);
+  lines.push(`          aws s3 sync ${yamlQuote(outputDir)} "s3://$SHIPDROP_S3_BUCKET/sites/${slug}/" --delete --exclude "versions/*" --exclude "previews/*" --endpoint-url "$SHIPDROP_S3_ENDPOINT"`);
+  if (enablePreviews) {
+    lines.push('      - name: Deploy preview');
+    lines.push("        if: github.event_name == 'pull_request'");
+    lines.push('        env:');
+    lines.push('          SHIPDROP_S3_ENDPOINT: ${{ secrets.SHIPDROP_S3_ENDPOINT }}');
+    lines.push('          SHIPDROP_S3_BUCKET: ${{ secrets.SHIPDROP_S3_BUCKET }}');
+    lines.push('        run: |');
+    lines.push(`          aws s3 sync ${yamlQuote(outputDir)} "s3://$SHIPDROP_S3_BUCKET/sites/${slug}/previews/pr-\${{ github.event.pull_request.number }}/" --endpoint-url "$SHIPDROP_S3_ENDPOINT"`);
+    lines.push('      - name: Comment preview URL on pull request');
+    lines.push("        if: github.event_name == 'pull_request'");
+    lines.push('        uses: actions/github-script@v7');
+    lines.push('        with:');
+    lines.push('          script: |');
+    lines.push(`            const url = \`${shipdropUrl}/sites/${slug}/previews/pr-\${{ github.event.pull_request.number }}/\`;`);
+    lines.push("            const marker = '<!-- shipdrop-preview -->';");
+    lines.push('            const body = `${marker}\\n🚀 **ShipDrop preview:** ${url}`;');
+    lines.push('            const { data: comments } = await github.rest.issues.listComments({');
+    lines.push('              owner: context.repo.owner,');
+    lines.push('              repo: context.repo.repo,');
+    lines.push('              issue_number: context.issue.number,');
+    lines.push('            });');
+    lines.push('            const existing = comments.find((c) => c.body && c.body.includes(marker));');
+    lines.push('            if (existing) {');
+    lines.push('              await github.rest.issues.updateComment({');
+    lines.push('                owner: context.repo.owner,');
+    lines.push('                repo: context.repo.repo,');
+    lines.push('                comment_id: existing.id,');
+    lines.push('                body,');
+    lines.push('              });');
+    lines.push('            } else {');
+    lines.push('              await github.rest.issues.createComment({');
+    lines.push('                owner: context.repo.owner,');
+    lines.push('                repo: context.repo.repo,');
+    lines.push('                issue_number: context.issue.number,');
+    lines.push('                body,');
+    lines.push('              });');
+    lines.push('            }');
+  }
+
+  const requiredSecrets: RequiredSecret[] = [
+    {
+      name: 'SHIPDROP_S3_ENDPOINT',
+      description: 'S3-compatible endpoint URL (for example https://<account>.r2.cloudflarestorage.com or https://s3.amazonaws.com).',
+    },
+    {
+      name: 'SHIPDROP_S3_BUCKET',
+      description: 'Bucket name that stores ShipDrop sites.',
+    },
+    {
+      name: 'SHIPDROP_S3_REGION',
+      description: 'Bucket region (for example auto for R2 or us-east-1 for AWS).',
+    },
+    {
+      name: 'SHIPDROP_S3_ACCESS_KEY_ID',
+      description: 'S3 access key ID with read/write/delete access to the bucket.',
+    },
+    {
+      name: 'SHIPDROP_S3_SECRET_ACCESS_KEY',
+      description: 'S3 secret access key paired with the access key ID.',
+    },
+  ];
+
+  return {
+    path: '.github/workflows/shipdrop.yml',
+    yaml: lines.join('\n') + '\n',
+    requiredSecrets,
+  };
+}
+
+/* ---------- GitHub API operations (injectable fetch) ---------- */
+
+function ghHeaders(token: string, extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    accept: 'application/vnd.github+json',
+    authorization: `Bearer ${token}`,
+    'x-github-api-version': '2022-11-28',
+    'user-agent': 'ShipDrop',
+    ...extra,
+  };
+}
+
+async function readError(res: Response): Promise<string> {
+  try {
+    const text = await res.text();
+    try {
+      const data = JSON.parse(text) as { message?: string };
+      if (data.message) return data.message;
+    } catch {
+      // Not JSON.
+    }
+    return text.slice(0, 300) || `HTTP ${res.status}`;
+  } catch {
+    return `HTTP ${res.status}`;
+  }
+}
+
+export async function exchangeGithubCode(input: {
+  clientId: string;
+  clientSecret: string;
+  code: string;
+  redirectUri: string;
+  fetchImpl?: FetchLike;
+}): Promise<string> {
+  const fetchImpl = input.fetchImpl ?? (fetch as unknown as FetchLike);
+  const res = await fetchImpl('https://github.com/login/oauth/access_token', {
+    method: 'POST',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      'user-agent': 'ShipDrop',
+    },
+    body: JSON.stringify({
+      client_id: input.clientId,
+      client_secret: input.clientSecret,
+      code: input.code,
+      redirect_uri: input.redirectUri,
+    }),
+  });
+  const text = await res.text();
+  let data: { access_token?: string; error?: string; error_description?: string };
+  try {
+    data = JSON.parse(text);
+  } catch {
+    try {
+      const params = new URLSearchParams(text);
+      data = {
+        access_token: params.get('access_token') ?? undefined,
+        error: params.get('error') ?? undefined,
+        error_description: params.get('error_description') ?? undefined,
+      };
+    } catch {
+      data = {};
+    }
+  }
+  if (!res.ok || !data.access_token) {
+    throw new Error(
+      data.error_description || data.error || `GitHub token exchange failed (HTTP ${res.status})`
+    );
+  }
+  return data.access_token;
+}
+
+export async function fetchGithubUser(
+  accessToken: string,
+  fetchImpl: FetchLike = fetch as unknown as FetchLike
+): Promise<GithubUser> {
+  const res = await fetchImpl('https://api.github.com/user', {
+    headers: ghHeaders(accessToken),
+  });
+  if (!res.ok) throw new Error(`GitHub user fetch failed: ${await readError(res)}`);
+  const data = (await res.json()) as {
+    login?: string;
+    name?: string | null;
+    avatar_url?: string;
+  };
+  if (!data.login) throw new Error('GitHub user response did not include a login');
+  return {
+    login: data.login,
+    name: data.name || data.login,
+    avatarUrl: data.avatar_url || '',
+  };
+}
+
+export interface GithubRepoSummary {
+  fullName: string;
+  owner: string;
+  name: string;
+  defaultBranch: string;
+  private: boolean;
+  updatedAt: string;
+  htmlUrl: string;
+}
+
+export async function listGithubRepos(
+  accessToken: string,
+  fetchImpl: FetchLike = fetch as unknown as FetchLike
+): Promise<GithubRepoSummary[]> {
+  const res = await fetchImpl(
+    'https://api.github.com/user/repos?sort=updated&per_page=100',
+    { headers: ghHeaders(accessToken) }
+  );
+  if (!res.ok) throw new Error(`GitHub repos fetch failed: ${await readError(res)}`);
+  const data = (await res.json()) as Array<Record<string, unknown>>;
+  if (!Array.isArray(data)) return [];
+  return data.map((repo) => {
+    const ownerObj = (repo.owner ?? {}) as Record<string, unknown>;
+    const owner = typeof ownerObj.login === 'string' ? ownerObj.login : '';
+    const name = typeof repo.name === 'string' ? repo.name : '';
+    return {
+      fullName:
+        typeof repo.full_name === 'string' ? repo.full_name : `${owner}/${name}`,
+      owner,
+      name,
+      defaultBranch:
+        typeof repo.default_branch === 'string' ? repo.default_branch : 'main',
+      private: Boolean(repo.private),
+      updatedAt: typeof repo.updated_at === 'string' ? repo.updated_at : '',
+      htmlUrl: typeof repo.html_url === 'string' ? repo.html_url : '',
+    };
+  });
+}
+
+export async function detectGithubRepo(
+  accessToken: string,
+  owner: string,
+  repo: string,
+  fetchImpl: FetchLike = fetch as unknown as FetchLike,
+  branch?: string
+): Promise<FrameworkDetection> {
+  const refQuery = branch ? `?ref=${encodeURIComponent(branch)}` : '';
+  const rootRes = await fetchImpl(
+    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents${refQuery}`,
+    { headers: ghHeaders(accessToken) }
+  );
+  if (!rootRes.ok) {
+    throw new Error(`GitHub contents fetch failed: ${await readError(rootRes)}`);
+  }
+  const rootData = (await rootRes.json()) as Array<{ name?: string }> | { name?: string };
+  const rootFiles = Array.isArray(rootData)
+    ? rootData.map((item) => String(item.name ?? '')).filter(Boolean)
+    : [];
+
+  let pkgJson: Record<string, unknown> | null = null;
+  if (rootFiles.includes('package.json')) {
+    const pkgQuery = branch ? `?ref=${encodeURIComponent(branch)}` : '';
+    const pkgRes = await fetchImpl(
+      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/package.json${pkgQuery}`,
+      { headers: ghHeaders(accessToken) }
+    );
+    if (pkgRes.ok) {
+      try {
+        const pkgData = (await pkgRes.json()) as {
+          content?: string;
+          encoding?: string;
+        };
+        if (typeof pkgData.content === 'string') {
+          const text =
+            pkgData.encoding === 'base64'
+              ? base64ToUtf8(pkgData.content)
+              : pkgData.content;
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            pkgJson = parsed as Record<string, unknown>;
+          }
+        }
+      } catch {
+        pkgJson = null;
+      }
+    }
+  }
+  return detectFramework(pkgJson, rootFiles);
+}
+
+async function getDefaultBranch(
+  accessToken: string,
+  owner: string,
+  repo: string,
+  fetchImpl: FetchLike
+): Promise<string> {
+  const res = await fetchImpl(
+    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    { headers: ghHeaders(accessToken) }
+  );
+  if (!res.ok) return 'main';
+  try {
+    const data = (await res.json()) as { default_branch?: string };
+    return data.default_branch || 'main';
+  } catch {
+    return 'main';
+  }
+}
+
+export async function commitWorkflowFile(input: {
+  accessToken: string;
+  owner: string;
+  repo: string;
+  branch?: string;
+  yaml: string;
+  message?: string;
+  fetchImpl?: FetchLike;
+}): Promise<{ ok: true; path: string; sha: string | null; updated: boolean; branch: string }> {
+  const fetchImpl = input.fetchImpl ?? (fetch as unknown as FetchLike);
+  const branch = input.branch || (await getDefaultBranch(input.accessToken, input.owner, input.repo, fetchImpl));
+  const path = '.github/workflows/shipdrop.yml';
+  const base = `https://api.github.com/repos/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.repo)}/contents/${path}`;
+
+  let existingSha: string | undefined;
+  const existingRes = await fetchImpl(`${base}?ref=${encodeURIComponent(branch)}`, {
+    headers: ghHeaders(input.accessToken),
+  });
+  if (existingRes.ok) {
+    try {
+      const existing = (await existingRes.json()) as { sha?: string };
+      if (existing.sha) existingSha = existing.sha;
+    } catch {
+      // Ignore malformed existing file metadata.
+    }
+  }
+
+  const body: Record<string, unknown> = {
+    message: input.message || 'Add ShipDrop deploy workflow',
+    content: utf8ToBase64(input.yaml),
+    branch,
+  };
+  if (existingSha) body.sha = existingSha;
+
+  const res = await fetchImpl(base, {
+    method: 'PUT',
+    headers: ghHeaders(input.accessToken, { 'content-type': 'application/json' }),
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    throw new Error(`GitHub workflow commit failed: ${await readError(res)}`);
+  }
+  let sha: string | null = existingSha ?? null;
+  try {
+    const data = (await res.json()) as { content?: { sha?: string } };
+    if (data.content?.sha) sha = data.content.sha;
+  } catch {
+    // Response body is optional.
+  }
+  return { ok: true, path, sha, updated: Boolean(existingSha), branch };
+}
+
+export async function dispatchGithubWorkflow(input: {
+  accessToken: string;
+  owner: string;
+  repo: string;
+  branch?: string;
+  fetchImpl?: FetchLike;
+}): Promise<{ ok: true; ref: string; workflow: string }> {
+  const fetchImpl = input.fetchImpl ?? (fetch as unknown as FetchLike);
+  const ref = input.branch || (await getDefaultBranch(input.accessToken, input.owner, input.repo, fetchImpl));
+  const workflow = 'shipdrop.yml';
+  const res = await fetchImpl(
+    `https://api.github.com/repos/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.repo)}/actions/workflows/${workflow}/dispatches`,
+    {
+      method: 'POST',
+      headers: ghHeaders(input.accessToken, { 'content-type': 'application/json' }),
+      body: JSON.stringify({ ref }),
+    }
+  );
+  if (!res.ok && res.status !== 204) {
+    throw new Error(`GitHub workflow dispatch failed: ${await readError(res)}`);
+  }
+  return { ok: true, ref, workflow };
+}
+
+export interface GithubWorkflowRun {
+  id: number;
+  runNumber: number;
+  status: string;
+  conclusion: string | null;
+  event: string;
+  headBranch: string;
+  headSha: string;
+  createdAt: string;
+  updatedAt: string;
+  htmlUrl: string;
+  displayTitle: string;
+}
+
+export async function listGithubWorkflowRuns(
+  accessToken: string,
+  owner: string,
+  repo: string,
+  fetchImpl: FetchLike = fetch as unknown as FetchLike
+): Promise<GithubWorkflowRun[]> {
+  const res = await fetchImpl(
+    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/shipdrop.yml/runs?per_page=20`,
+    { headers: ghHeaders(accessToken) }
+  );
+  if (!res.ok) throw new Error(`GitHub workflow runs fetch failed: ${await readError(res)}`);
+  const data = (await res.json()) as { workflow_runs?: Array<Record<string, unknown>> };
+  const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+  return runs.map((run) => ({
+    id: Number(run.id ?? 0),
+    runNumber: Number(run.run_number ?? 0),
+    status: String(run.status ?? ''),
+    conclusion: typeof run.conclusion === 'string' ? run.conclusion : null,
+    event: String(run.event ?? ''),
+    headBranch: String(run.head_branch ?? ''),
+    headSha: String(run.head_sha ?? ''),
+    createdAt: String(run.created_at ?? ''),
+    updatedAt: String(run.updated_at ?? ''),
+    htmlUrl: String(run.html_url ?? ''),
+    displayTitle: String(run.display_title ?? run.name ?? 'Workflow run'),
+  }));
+}
+
+export interface GithubLogStep {
+  number: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+}
+
+export interface GithubLogJob {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  htmlUrl: string;
+  steps: GithubLogStep[];
+}
+
+export interface GithubRunLogSummary {
+  runId: string;
+  status: string;
+  conclusion: string | null;
+  htmlUrl: string;
+  name: string;
+  headSha: string;
+  jobs: GithubLogJob[];
+  logs: Array<{ name: string; text: string }>;
+}
+
+export async function getGithubRunLogs(input: {
+  accessToken: string;
+  owner: string;
+  repo: string;
+  runId: string | number;
+  fetchImpl?: FetchLike;
+}): Promise<GithubRunLogSummary> {
+  const fetchImpl = input.fetchImpl ?? (fetch as unknown as FetchLike);
+  const repoBase = `https://api.github.com/repos/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.repo)}`;
+  const runId = String(input.runId);
+
+  let runMeta: {
+    status?: string;
+    conclusion?: string | null;
+    html_url?: string;
+    name?: string;
+    head_sha?: string;
+  } = {};
+  try {
+    const runRes = await fetchImpl(`${repoBase}/actions/runs/${runId}`, {
+      headers: ghHeaders(input.accessToken),
+    });
+    if (runRes.ok) {
+      runMeta = (await runRes.json()) as typeof runMeta;
+    }
+  } catch {
+    runMeta = {};
+  }
+
+  const jobsRes = await fetchImpl(`${repoBase}/actions/runs/${runId}/jobs`, {
+    headers: ghHeaders(input.accessToken),
+  });
+  if (!jobsRes.ok) {
+    throw new Error(`GitHub run jobs fetch failed: ${await readError(jobsRes)}`);
+  }
+  const jobsData = (await jobsRes.json()) as { jobs?: Array<Record<string, unknown>> };
+  const jobs: GithubLogJob[] = (Array.isArray(jobsData.jobs) ? jobsData.jobs : []).map(
+    (job) => {
+      const rawSteps = Array.isArray(job.steps) ? (job.steps as Array<Record<string, unknown>>) : [];
+      return {
+        id: Number(job.id ?? 0),
+        name: String(job.name ?? 'Job'),
+        status: String(job.status ?? ''),
+        conclusion: typeof job.conclusion === 'string' ? job.conclusion : null,
+        startedAt: typeof job.started_at === 'string' ? job.started_at : null,
+        completedAt: typeof job.completed_at === 'string' ? job.completed_at : null,
+        htmlUrl: String(job.html_url ?? ''),
+        steps: rawSteps.map((step) => ({
+          number: Number(step.number ?? 0),
+          name: String(step.name ?? ''),
+          status: String(step.status ?? ''),
+          conclusion: typeof step.conclusion === 'string' ? step.conclusion : null,
+          startedAt: typeof step.started_at === 'string' ? step.started_at : null,
+          completedAt: typeof step.completed_at === 'string' ? step.completed_at : null,
+        })),
+      };
+    }
+  );
+
+  const logs: Array<{ name: string; text: string }> = [];
+  try {
+    const logsRes = await fetchImpl(`${repoBase}/actions/runs/${runId}/logs`, {
+      headers: ghHeaders(input.accessToken, {
+        accept: 'application/vnd.github+json, application/zip, */*',
+      }),
+    });
+    if (logsRes.ok) {
+      const contentType = logsRes.headers.get('content-type') || '';
+      const buffer = new Uint8Array(await logsRes.arrayBuffer());
+      const looksLikeZip =
+        /zip/i.test(contentType) ||
+        (buffer.length >= 4 &&
+          buffer[0] === 0x50 &&
+          buffer[1] === 0x4b &&
+          buffer[2] === 0x03 &&
+          buffer[3] === 0x04);
+      if (looksLikeZip) {
+        try {
+          const unzipped = unzipSync(buffer);
+          for (const [name, data] of Object.entries(unzipped)) {
+            logs.push({
+              name,
+              text: new TextDecoder().decode(data).slice(0, 20000),
+            });
+          }
+        } catch {
+          // Ignore malformed zip archives.
+        }
+      } else if (buffer.length > 0) {
+        logs.push({
+          name: 'run.log',
+          text: new TextDecoder().decode(buffer).slice(0, 20000),
+        });
+      }
+    }
+  } catch {
+    // Logs are optional; job metadata is still returned.
+  }
+
+  return {
+    runId,
+    status: String(runMeta.status ?? ''),
+    conclusion: typeof runMeta.conclusion === 'string' ? runMeta.conclusion : null,
+    htmlUrl: String(runMeta.html_url ?? ''),
+    name: String(runMeta.name ?? 'ShipDrop Deploy'),
+    headSha: String(runMeta.head_sha ?? ''),
+    jobs,
+    logs,
+  };
+}

@@ -344,6 +344,10 @@ describe('POST /api/deploy', () => {
       'sites/folder-site/css/site.css',
       'sites/folder-site/env.js',
       'sites/folder-site/index.html',
+      'sites/folder-site/versions/v1/app.js',
+      'sites/folder-site/versions/v1/css/site.css',
+      'sites/folder-site/versions/v1/env.js',
+      'sites/folder-site/versions/v1/index.html',
     ]);
     const js = mock.getObject('sites/folder-site/app.js')!;
     expect(js.contentType).toContain('text/javascript');
@@ -378,6 +382,9 @@ describe('POST /api/deploy', () => {
       'sites/zip-site/assets/main.css',
       'sites/zip-site/env.js',
       'sites/zip-site/index.html',
+      'sites/zip-site/versions/v1/assets/main.css',
+      'sites/zip-site/versions/v1/env.js',
+      'sites/zip-site/versions/v1/index.html',
     ]);
   });
 
@@ -528,7 +535,7 @@ describe('POST /api/sites and delete', () => {
     };
     expect(data.ok).toBe(true);
     expect(data.slug).toBe('demo');
-    expect(data.deletedCount).toBe(3);
+    expect(data.deletedCount).toBe(5);
     expect(mock.listKeys().filter((k) => k.startsWith('sites/demo/'))).toEqual([]);
 
     const listRes = await jsonRequest('/api/sites', { config: baseConfig });

@@ -8,6 +8,32 @@ export interface StorageConfig {
   publicBaseUrl?: string;
 }
 
+export interface SiteVersion {
+  id: string;
+  number: number;
+  createdAt: string;
+  fileCount: number;
+  totalBytes: number;
+  envKeys: string[];
+  source?: 'upload' | 'github';
+  note?: string;
+  commitSha?: string;
+  publicUrl: string;
+}
+
+export interface SitePreview {
+  id: string;
+  slug: string;
+  createdAt: string;
+  updatedAt?: string;
+  fileCount: number;
+  totalBytes: number;
+  branch?: string;
+  prNumber?: number;
+  commitSha?: string;
+  publicUrl: string;
+}
+
 export interface SiteMetadata {
   slug: string;
   createdAt: string;
@@ -17,6 +43,9 @@ export interface SiteMetadata {
   publicUrl: string;
   updatedAt?: string;
   spa?: boolean;
+  activeVersion?: string;
+  versionCount?: number;
+  versions?: SiteVersion[];
 }
 
 export interface DeployResult {
@@ -27,6 +56,10 @@ export interface DeployResult {
   totalBytes: number;
   envKeys: string[];
   createdAt: string;
+  versionId?: string;
+  activeVersion?: string;
+  versionCount?: number;
+  versions?: SiteVersion[];
 }
 
 export interface NormalizedFile {
@@ -63,4 +96,34 @@ export interface RenameResult {
   publicUrl: string;
   movedCount: number;
   updatedAt: string;
+}
+
+export interface ListVersionsResult {
+  ok: true;
+  slug: string;
+  activeVersion: string | null;
+  versions: SiteVersion[];
+}
+
+export interface ActivateVersionResult {
+  ok: true;
+  slug: string;
+  activeVersion: string;
+  publicUrl: string;
+  versions: SiteVersion[];
+}
+
+export interface DeleteVersionResult {
+  ok: true;
+  slug: string;
+  deletedVersionId: string;
+  deletedCount: number;
+  versions: SiteVersion[];
+}
+
+export interface DeletePreviewResult {
+  ok: true;
+  slug: string;
+  previewId: string;
+  deletedCount: number;
 }

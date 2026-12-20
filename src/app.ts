@@ -1,17 +1,40 @@
 import { Hono, type Context } from 'hono';
-import { UI_HTML } from './ui.js';
+import { UI_HTML } from './client-bundle.generated.js';
 import {
+  activateSiteVersion,
+  deletePreview,
   deleteSite,
+  deleteSiteVersion,
+  deployPreview,
   deploySite,
   formatStorageError,
+  listPreviews,
+  listSiteVersions,
   listSites,
+  PreviewNotFoundError,
   renameSite,
   SiteConflictError,
   SiteNotFoundError,
   StorageConfigError,
   testConnection,
   validateStorageConfig,
+  VersionActiveError,
+  VersionNotFoundError,
 } from './lib/s3.js';
+import {
+  commitWorkflowFile,
+  detectGithubRepo,
+  dispatchGithubWorkflow,
+  exchangeGithubCode,
+  fetchGithubUser,
+  generateShipDropWorkflow,
+  getGithubRunLogs,
+  listGithubRepos,
+  listGithubWorkflowRuns,
+  readGithubSession,
+  sealGithubSession,
+  type GithubSessionPayload,
+} from './lib/github.js';
 import { handleSiteProxy } from './lib/site-proxy.js';
 import {
   generateSlug,
@@ -250,6 +273,83 @@ async function enforceAuth(c: AppContext): Promise<AuthCheckOk | Response> {
     );
   }
   return { ok: true, user, env };
+}
+
+function safeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function errorStatus(error: unknown): number | null {
+  if (error instanceof SiteNotFoundError) return 404;
+  if (error instanceof SiteConflictError) return 409;
+  if (error instanceof VersionNotFoundError) return 404;
+  if (error instanceof VersionActiveError) return 400;
+  if (error instanceof PreviewNotFoundError) return 404;
+  const status = (error as { status?: unknown })?.status;
+  return typeof status === 'number' ? status : null;
+}
+
+function githubErrorResponse(error: unknown): Response {
+  const message = error instanceof Error ? error.message : String(error);
+  const status = /401|Bad credentials|Requires authentication/i.test(message)
+    ? 401
+    : /404|Not Found/i.test(message)
+      ? 404
+      : 502;
+  return jsonError(message, status);
+}
+
+async function readUploadedFiles(
+  form: FormData
+): Promise<{ ok: true; files: InputFile[] } | { ok: false; error: string }> {
+  const uploaded = form
+    .getAll('files')
+    .filter(isFileLike) as unknown as UploadedFileLike[];
+  if (uploaded.length === 0) {
+    return { ok: false, error: 'At least one file is required' };
+  }
+  let paths: string[] | null = null;
+  const pathsField = form.get('paths');
+  if (typeof pathsField === 'string' && pathsField.trim() !== '') {
+    let parsedPaths: unknown;
+    try {
+      parsedPaths = JSON.parse(pathsField);
+    } catch {
+      return { ok: false, error: 'paths must be valid JSON' };
+    }
+    if (!Array.isArray(parsedPaths) || parsedPaths.some((p) => typeof p !== 'string')) {
+      return { ok: false, error: 'paths must be an array of strings' };
+    }
+    paths = parsedPaths as string[];
+  }
+  const inputFiles: InputFile[] = [];
+  for (let i = 0; i < uploaded.length; i++) {
+    const file = uploaded[i];
+    const path = paths?.[i] ?? file.name;
+    const data = new Uint8Array(await file.arrayBuffer());
+    inputFiles.push({ path, data });
+  }
+  return { ok: true, files: inputFiles };
+}
+
+const GH_SESSION_COOKIE = 'shipdrop_gh_session';
+const GH_STATE_COOKIE = 'shipdrop_gh_state';
+
+function githubOAuthConfigured(env: RuntimeEnv): boolean {
+  return Boolean(
+    env.GITHUB_CLIENT_ID?.trim() && env.GITHUB_CLIENT_SECRET?.trim()
+  );
+}
+
+function githubOAuthSecret(env: RuntimeEnv): string {
+  return (
+    env.GITHUB_OAUTH_SECRET?.trim() ||
+    env.BETTER_AUTH_SECRET?.trim() ||
+    'shipdrop-github-oauth-fallback-secret'
+  );
 }
 
 export function createApp() {
@@ -614,10 +714,17 @@ export function createApp() {
         throw error;
       }
 
+      const noteField = form.get('note');
+      const sourceField = form.get('source');
+      const commitField = form.get('commitSha');
       const result = await deploySite(config, {
         slug,
         files: normalized,
         env,
+        note: typeof noteField === 'string' && noteField.trim() ? noteField.trim() : undefined,
+        source: sourceField === 'github' ? 'github' : 'upload',
+        commitSha:
+          typeof commitField === 'string' && commitField.trim() ? commitField.trim() : undefined,
       });
 
       const responseBody: JsonObject = { ...result };
@@ -757,6 +864,453 @@ export function createApp() {
         return jsonError(error.message, 400);
       }
       return jsonError(formatStorageError(error), 502);
+    }
+  });
+
+  /* ---------- Version management ---------- */
+
+  const parseSiteSlug = (rawParam: string): string | null => {
+    const slug = sanitizeSlug(rawParam);
+    if (!slug || slug !== rawParam) return null;
+    return slug;
+  };
+
+  app.post('/api/sites/:slug/versions/list', async (c) => {
+    const auth = await enforceAuth(c);
+    if (auth instanceof Response) return auth;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const config = parseStorageConfig(body.config);
+      const slug = parseSiteSlug(c.req.param('slug') ?? '');
+      if (!slug) return jsonError('Invalid slug', 400);
+      const result = await listSiteVersions(config, slug);
+      return jsonResponse(result, 200);
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      const status = errorStatus(error);
+      if (status) return jsonError((error as Error).message, status);
+      return jsonError(formatStorageError(error), 502);
+    }
+  });
+
+  const handleActivateVersion = async (c: AppContext): Promise<Response> => {
+    const auth = await enforceAuth(c);
+    if (auth instanceof Response) return auth;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const config = parseStorageConfig(body.config);
+      const slug = parseSiteSlug(c.req.param('slug') ?? '');
+      if (!slug) return jsonError('Invalid slug', 400);
+      const versionId = c.req.param('versionId') ?? '';
+      const result = await activateSiteVersion(config, slug, versionId);
+      return jsonResponse(result, 200);
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      const status = errorStatus(error);
+      if (status) return jsonError((error as Error).message, status);
+      return jsonError(formatStorageError(error), 502);
+    }
+  };
+
+  app.post('/api/sites/:slug/versions/:versionId/activate', handleActivateVersion);
+
+  const handleDeleteVersion = async (c: AppContext): Promise<Response> => {
+    const auth = await enforceAuth(c);
+    if (auth instanceof Response) return auth;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const config = parseStorageConfig(body.config);
+      const slug = parseSiteSlug(c.req.param('slug') ?? '');
+      if (!slug) return jsonError('Invalid slug', 400);
+      const versionId = c.req.param('versionId') ?? '';
+      const result = await deleteSiteVersion(config, slug, versionId);
+      return jsonResponse(result, 200);
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      const status = errorStatus(error);
+      if (status) return jsonError((error as Error).message, status);
+      return jsonError(formatStorageError(error), 502);
+    }
+  };
+
+  app.delete('/api/sites/:slug/versions/:versionId', handleDeleteVersion);
+  app.post('/api/sites/:slug/versions/:versionId/delete', handleDeleteVersion);
+
+  /* ---------- Preview deployments ---------- */
+
+  app.post('/api/sites/:slug/previews/list', async (c) => {
+    const auth = await enforceAuth(c);
+    if (auth instanceof Response) return auth;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const config = parseStorageConfig(body.config);
+      const slug = parseSiteSlug(c.req.param('slug') ?? '');
+      if (!slug) return jsonError('Invalid slug', 400);
+      const previews = await listPreviews(config, slug);
+      return jsonResponse({ ok: true, slug, previews }, 200);
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      const status = errorStatus(error);
+      if (status) return jsonError((error as Error).message, status);
+      return jsonError(formatStorageError(error), 502);
+    }
+  });
+
+  app.post('/api/sites/:slug/previews/:previewId', async (c) => {
+    const auth = await enforceAuth(c);
+    if (auth instanceof Response) return auth;
+    try {
+      const slug = parseSiteSlug(c.req.param('slug') ?? '');
+      if (!slug) return jsonError('Invalid slug', 400);
+      let form: Awaited<ReturnType<typeof c.req.raw.formData>>;
+      try {
+        form = await c.req.raw.formData();
+      } catch {
+        return jsonError('Expected multipart/form-data body', 400);
+      }
+      const configField = form.get('config');
+      if (typeof configField !== 'string' || !configField.trim()) {
+        return jsonError('Missing config field', 400);
+      }
+      let configRaw: unknown;
+      try {
+        configRaw = JSON.parse(configField);
+      } catch {
+        return jsonError('config must be valid JSON', 400);
+      }
+      const config = parseStorageConfig(configRaw);
+      const env = parseEnv(form.get('env') ?? undefined);
+      const uploaded = await readUploadedFiles(form);
+      if (!uploaded.ok) return jsonError(uploaded.error, 400);
+      let normalized;
+      try {
+        normalized = normalizeFiles(uploaded.files);
+      } catch (error) {
+        if (error instanceof NormalizeError) return jsonError(error.message, 400);
+        throw error;
+      }
+      const branchField = form.get('branch');
+      const prField = form.get('prNumber');
+      const commitField = form.get('commitSha');
+      const prNumber =
+        typeof prField === 'string' && prField.trim() !== '' && Number.isFinite(Number(prField))
+          ? Number(prField)
+          : undefined;
+      const preview = await deployPreview(config, {
+        slug,
+        previewId: c.req.param('previewId') ?? '',
+        files: normalized,
+        env,
+        branch: typeof branchField === 'string' && branchField.trim() ? branchField.trim() : undefined,
+        prNumber,
+        commitSha:
+          typeof commitField === 'string' && commitField.trim() ? commitField.trim() : undefined,
+      });
+      return jsonResponse({ ok: true, ...preview }, 200);
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      const status = errorStatus(error);
+      if (status) return jsonError((error as Error).message, status);
+      return jsonError(formatStorageError(error), 502);
+    }
+  });
+
+  const handleDeletePreview = async (c: AppContext): Promise<Response> => {
+    const auth = await enforceAuth(c);
+    if (auth instanceof Response) return auth;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const config = parseStorageConfig(body.config);
+      const slug = parseSiteSlug(c.req.param('slug') ?? '');
+      if (!slug) return jsonError('Invalid slug', 400);
+      const previewId = c.req.param('previewId') ?? '';
+      const result = await deletePreview(config, slug, previewId);
+      return jsonResponse(result, 200);
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      const status = errorStatus(error);
+      if (status) return jsonError((error as Error).message, status);
+      return jsonError(formatStorageError(error), 502);
+    }
+  };
+
+  app.delete('/api/sites/:slug/previews/:previewId', handleDeletePreview);
+  app.post('/api/sites/:slug/previews/:previewId/delete', handleDeletePreview);
+
+  /* ---------- GitHub OAuth, framework detection, Actions ---------- */
+
+  const getGithubSession = async (c: AppContext): Promise<GithubSessionPayload | null> => {
+    const env = getRuntimeEnv(c);
+    const token = getCookieValue(c.req.header('cookie'), GH_SESSION_COOKIE);
+    return readGithubSession(githubOAuthSecret(env), token);
+  };
+
+  const requireGithubSession = async (
+    c: AppContext
+  ): Promise<GithubSessionPayload | Response> => {
+    const session = await getGithubSession(c);
+    if (!session) {
+      return jsonError('GitHub is not connected. Sign in with GitHub first.', 401);
+    }
+    return session;
+  };
+
+  app.get('/api/github/status', async (c) => {
+    const env = getRuntimeEnv(c);
+    const configured = githubOAuthConfigured(env);
+    const session = configured ? await getGithubSession(c) : null;
+    const body: JsonObject = {
+      ok: true,
+      configured,
+      connected: Boolean(session),
+    };
+    if (session) body.user = session.user;
+    return jsonResponse(body, 200);
+  });
+
+  app.get('/api/github/login', (c) => {
+    const env = getRuntimeEnv(c);
+    if (!githubOAuthConfigured(env)) {
+      return jsonError(
+        'GitHub OAuth is not configured. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET.',
+        503
+      );
+    }
+    const origin = new URL(c.req.url).origin;
+    const redirectUri = `${origin}/api/github/callback`;
+    const stateBytes = crypto.getRandomValues(new Uint8Array(24));
+    let state = '';
+    for (let i = 0; i < stateBytes.length; i++) {
+      state += stateBytes[i].toString(16).padStart(2, '0');
+    }
+    const secure = isSecureRequest(c.req.raw, env);
+    const stateCookie =
+      `${GH_STATE_COOKIE}=${state}; Max-Age=600; Path=/; HttpOnly; SameSite=Lax` +
+      (secure ? '; Secure' : '');
+    const location =
+      `https://github.com/login/oauth/authorize` +
+      `?client_id=${encodeURIComponent(env.GITHUB_CLIENT_ID!.trim())}` +
+      `&redirect_uri=${encodeURIComponent(redirectUri)}` +
+      `&scope=repo,workflow&state=${state}`;
+    return new Response(null, {
+      status: 302,
+      headers: { location, 'set-cookie': stateCookie },
+    });
+  });
+
+  app.get('/api/github/callback', async (c) => {
+    const env = getRuntimeEnv(c);
+    if (!githubOAuthConfigured(env)) {
+      return jsonError(
+        'GitHub OAuth is not configured. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET.',
+        503
+      );
+    }
+    const url = new URL(c.req.url);
+    const state = url.searchParams.get('state') ?? '';
+    const cookieState = getCookieValue(c.req.header('cookie'), GH_STATE_COOKIE) ?? '';
+    if (!state || !cookieState || !safeEqual(state, cookieState)) {
+      return jsonError('Invalid or missing GitHub OAuth state', 400);
+    }
+    const code = url.searchParams.get('code') ?? '';
+    if (!code) return jsonError('Missing GitHub OAuth code', 400);
+    try {
+      const origin = url.origin;
+      const accessToken = await exchangeGithubCode({
+        clientId: env.GITHUB_CLIENT_ID!.trim(),
+        clientSecret: env.GITHUB_CLIENT_SECRET!.trim(),
+        code,
+        redirectUri: `${origin}/api/github/callback`,
+      });
+      const user = await fetchGithubUser(accessToken);
+      const sessionToken = await sealGithubSession(githubOAuthSecret(env), {
+        accessToken,
+        user,
+      });
+      const secure = isSecureRequest(c.req.raw, env);
+      const sessionCookie =
+        `${GH_SESSION_COOKIE}=${sessionToken}; Max-Age=2592000; Path=/; HttpOnly; SameSite=Lax` +
+        (secure ? '; Secure' : '');
+      const clearState =
+        `${GH_STATE_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax` +
+        (secure ? '; Secure' : '');
+      const headers = new Headers({ location: '/?github=connected' });
+      headers.append('set-cookie', sessionCookie);
+      headers.append('set-cookie', clearState);
+      return new Response(null, { status: 302, headers });
+    } catch (error) {
+      return jsonError(
+        error instanceof Error ? error.message : 'GitHub OAuth callback failed',
+        502
+      );
+    }
+  });
+
+  app.post('/api/github/logout', (c) => {
+    const env = getRuntimeEnv(c);
+    const secure = isSecureRequest(c.req.raw, env);
+    const clear =
+      `${GH_SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax` +
+      (secure ? '; Secure' : '');
+    return jsonResponse({ ok: true, connected: false }, 200, [clear]);
+  });
+
+  app.post('/api/github/workflow/preview', async (c) => {
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const slug = sanitizeSlug(
+        typeof body.slug === 'string' && body.slug.trim() ? body.slug : 'my-site'
+      ) || 'my-site';
+      const workflow = generateShipDropWorkflow({
+        slug,
+        branch:
+          typeof body.branch === 'string' && body.branch.trim()
+            ? body.branch.trim()
+            : 'main',
+        installCommand:
+          typeof body.installCommand === 'string' ? body.installCommand : '',
+        buildCommand:
+          typeof body.buildCommand === 'string' ? body.buildCommand : '',
+        outputDir:
+          typeof body.outputDir === 'string' && body.outputDir.trim()
+            ? body.outputDir.trim()
+            : '.',
+        enablePreviews: body.enablePreviews !== false,
+        shipdropUrl:
+          typeof body.shipdropUrl === 'string' ? body.shipdropUrl : undefined,
+      });
+      return jsonResponse(workflow as unknown as JsonObject, 200);
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      return jsonError(formatStorageError(error), 502);
+    }
+  });
+
+  app.get('/api/github/repos', async (c) => {
+    const session = await requireGithubSession(c);
+    if (session instanceof Response) return session;
+    try {
+      const repos = await listGithubRepos(session.accessToken);
+      return jsonResponse(repos as unknown as JsonObject, 200);
+    } catch (error) {
+      return githubErrorResponse(error);
+    }
+  });
+
+  app.get('/api/github/repos/:owner/:repo/detect', async (c) => {
+    const session = await requireGithubSession(c);
+    if (session instanceof Response) return session;
+    try {
+      const branch = new URL(c.req.url).searchParams.get('branch') || undefined;
+      const detection = await detectGithubRepo(
+        session.accessToken,
+        c.req.param('owner') ?? '',
+        c.req.param('repo') ?? '',
+        undefined,
+        branch
+      );
+      return jsonResponse(detection as unknown as JsonObject, 200);
+    } catch (error) {
+      return githubErrorResponse(error);
+    }
+  });
+
+  app.post('/api/github/repos/:owner/:repo/workflow', async (c) => {
+    const session = await requireGithubSession(c);
+    if (session instanceof Response) return session;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const owner = c.req.param('owner') ?? '';
+      const repo = c.req.param('repo') ?? '';
+      const branch =
+        typeof body.branch === 'string' && body.branch.trim()
+          ? body.branch.trim()
+          : undefined;
+      let yaml = typeof body.yaml === 'string' ? body.yaml : '';
+      if (!yaml) {
+        const slug = sanitizeSlug(
+          typeof body.slug === 'string' && body.slug.trim() ? body.slug : repo
+        ) || 'my-site';
+        yaml = generateShipDropWorkflow({
+          slug,
+          branch: branch ?? 'main',
+          installCommand:
+            typeof body.installCommand === 'string' ? body.installCommand : '',
+          buildCommand:
+            typeof body.buildCommand === 'string' ? body.buildCommand : '',
+          outputDir:
+            typeof body.outputDir === 'string' && body.outputDir.trim()
+              ? body.outputDir.trim()
+              : '.',
+          enablePreviews: body.enablePreviews !== false,
+          shipdropUrl:
+            typeof body.shipdropUrl === 'string' ? body.shipdropUrl : undefined,
+        }).yaml;
+      }
+      const result = await commitWorkflowFile({
+        accessToken: session.accessToken,
+        owner,
+        repo,
+        branch,
+        yaml,
+      });
+      return jsonResponse(result as unknown as JsonObject, 200);
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      return githubErrorResponse(error);
+    }
+  });
+
+  app.post('/api/github/repos/:owner/:repo/dispatch', async (c) => {
+    const session = await requireGithubSession(c);
+    if (session instanceof Response) return session;
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const branch =
+        typeof body.branch === 'string' && body.branch.trim()
+          ? body.branch.trim()
+          : undefined;
+      const result = await dispatchGithubWorkflow({
+        accessToken: session.accessToken,
+        owner: c.req.param('owner') ?? '',
+        repo: c.req.param('repo') ?? '',
+        branch,
+      });
+      return jsonResponse(result as unknown as JsonObject, 200);
+    } catch (error) {
+      if (error instanceof StorageConfigError) return jsonError(error.message, 400);
+      return githubErrorResponse(error);
+    }
+  });
+
+  app.get('/api/github/repos/:owner/:repo/runs', async (c) => {
+    const session = await requireGithubSession(c);
+    if (session instanceof Response) return session;
+    try {
+      const runs = await listGithubWorkflowRuns(
+        session.accessToken,
+        c.req.param('owner') ?? '',
+        c.req.param('repo') ?? ''
+      );
+      return jsonResponse(runs as unknown as JsonObject, 200);
+    } catch (error) {
+      return githubErrorResponse(error);
+    }
+  });
+
+  app.get('/api/github/repos/:owner/:repo/runs/:runId/logs', async (c) => {
+    const session = await requireGithubSession(c);
+    if (session instanceof Response) return session;
+    try {
+      const logs = await getGithubRunLogs({
+        accessToken: session.accessToken,
+        owner: c.req.param('owner') ?? '',
+        repo: c.req.param('repo') ?? '',
+        runId: c.req.param('runId') ?? '',
+      });
+      return jsonResponse(logs as unknown as JsonObject, 200);
+    } catch (error) {
+      return githubErrorResponse(error);
     }
   });
 

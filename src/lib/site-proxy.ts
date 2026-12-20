@@ -45,27 +45,43 @@ function queryWithoutRedirect(url: URL): string {
   return query ? `?${query}` : '';
 }
 
+function isSafeScopedId(value: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(value) && !value.includes('..');
+}
+
 /**
  * Rewrite root-relative Vite/React asset references in an HTML document so
- * they resolve under `/sites/<slug>/`. Absolute URLs, protocol-relative URLs,
- * relative URLs, hashes, data URLs and already-prefixed paths stay unchanged.
+ * they resolve under the given path prefix (for example `/sites/my-site/`).
+ * Absolute URLs, protocol-relative URLs, relative URLs, hashes, data URLs and
+ * already-prefixed paths stay unchanged.
  */
-export function rewriteHtmlForSitePrefix(html: string, slug: string): string {
+export function rewriteHtmlForPrefix(html: string, prefix: string): string {
   if (!html) return html;
-  const prefix = `/sites/${slug}/`;
+  const normalizedPrefix = prefix.endsWith('/') ? prefix : `${prefix}/`;
+  const barePrefix = normalizedPrefix.slice(0, -1);
   return html.replace(
     /(\s(?:src|href|action|poster)\s*=\s*)(["'])(\/[^"']*)\2/gi,
     (match, attr: string, quote: string, value: string) => {
       if (!value.startsWith('/') || value.startsWith('//')) return match;
-      if (value === `/sites/${slug}` || value.startsWith(prefix)) return match;
-      return `${attr}${quote}${prefix}${value.slice(1)}${quote}`;
+      if (value === barePrefix || value.startsWith(normalizedPrefix)) return match;
+      return `${attr}${quote}${normalizedPrefix}${value.slice(1)}${quote}`;
     }
   );
 }
 
+export function rewriteHtmlForSitePrefix(html: string, slug: string): string {
+  return rewriteHtmlForPrefix(html, `/sites/${slug}/`);
+}
+
+interface ResolvedTarget {
+  storePrefix: string;
+  urlPrefix: string;
+}
+
 /**
- * Public router for `/sites/:slug` and `/sites/:slug/*`. This handler is
- * intentionally not gated by authentication.
+ * Public router for `/sites/:slug`, `/sites/:slug/*`,
+ * `/sites/:slug/versions/:versionId/*` and `/sites/:slug/previews/:previewId/*`.
+ * This handler is intentionally not gated by authentication.
  */
 export async function handleSiteProxy(
   request: Request,
@@ -119,8 +135,35 @@ export async function handleSiteProxy(
     url.searchParams.get('redirect') === '1' ||
     env.SHIPDROP_SITE_ROUTING_MODE === 'redirect';
 
+  // Detect scoped version/preview routing.
+  const restClean = decodedRest.replace(/^\/+/, '');
+  const segments = restClean.split('/');
+  let target: ResolvedTarget = {
+    storePrefix: `sites/${slug}`,
+    urlPrefix: `/sites/${slug}`,
+  };
+  let scopedBase: string | null = null;
+
+  if (segments[0] === 'versions' || segments[0] === 'previews') {
+    const kind = segments[0];
+    const scopedId = segments[1] ?? '';
+    if (!isSafeScopedId(scopedId)) {
+      return textResponse('Invalid ' + kind.slice(0, -1) + ' id', 400);
+    }
+    target = {
+      storePrefix: `sites/${slug}/${kind}/${scopedId}`,
+      urlPrefix: `/sites/${slug}/${kind}/${scopedId}`,
+    };
+    scopedBase = `${target.urlPrefix}/`;
+    // Exact `/sites/:slug/versions/:id` (or previews) → 302 to trailing slash.
+    const exactScoped = restClean === `${kind}/${scopedId}` && !rawRest.endsWith('/');
+    if (exactScoped) {
+      return redirectResponse(`${target.urlPrefix}/${url.search}`);
+    }
+  }
+
   // Exact `/sites/:slug` (no trailing slash).
-  if (rawRest === '') {
+  if (rawRest === '' && scopedBase === null) {
     if (redirectMode) {
       return redirectResponse(
         `${base}/sites/${slug}/index.html${queryWithoutRedirect(url)}`
@@ -129,25 +172,40 @@ export async function handleSiteProxy(
     return redirectResponse(`/sites/${slug}/${url.search}`);
   }
 
-  const trimmedRest = decodedRest.replace(/^\/+/, '');
+  let trimmedRest: string;
+  if (scopedBase !== null) {
+    const prefixParts = target.urlPrefix.split('/').filter(Boolean);
+    const parts = restClean.split('/').filter((p) => p !== '');
+    // Drop the scoped prefix segments (sites, slug, kind, id) — restClean
+    // already starts at `versions/` or `previews/`.
+    void prefixParts;
+    trimmedRest = parts.slice(2).join('/');
+    if (restClean.endsWith('/')) trimmedRest += '/';
+  } else {
+    trimmedRest = restClean;
+  }
+
   const isDirectory = trimmedRest === '' || trimmedRest.endsWith('/');
-  const targetSubpath = isDirectory ? `${trimmedRest}index.html` : trimmedRest;
+  const cleanTrimmed = trimmedRest.replace(/^\/+/, '');
+  const targetSubpath = isDirectory ? `${cleanTrimmed}index.html` : cleanTrimmed;
   const requestedSegment = isDirectory
     ? ''
-    : trimmedRest.split('/').pop() || '';
+    : cleanTrimmed.split('/').pop() || '';
   const hasStaticExtension = requestedSegment.includes('.');
 
   if (redirectMode) {
     return redirectResponse(
-      `${base}/sites/${slug}/${encodePath(targetSubpath)}${queryWithoutRedirect(url)}`
+      `${base}/${target.storePrefix}/${encodePath(targetSubpath)}${queryWithoutRedirect(url)}`
     );
   }
 
   const upstreamMethod = method === 'HEAD' ? 'HEAD' : 'GET';
+  const htmlPrefix = `${target.urlPrefix}/`;
 
   const proxyHtml = async (upstream: Response): Promise<Response> => {
     const text = upstreamMethod === 'HEAD' ? '' : await upstream.text();
-    const body = upstreamMethod === 'HEAD' ? null : rewriteHtmlForSitePrefix(text, slug);
+    const body =
+      upstreamMethod === 'HEAD' ? null : rewriteHtmlForPrefix(text, htmlPrefix);
     return new Response(body, {
       status: 200,
       headers: {
@@ -157,7 +215,7 @@ export async function handleSiteProxy(
     });
   };
 
-  const targetUrl = `${base}/sites/${slug}/${encodePath(targetSubpath)}`;
+  const targetUrl = `${base}/${target.storePrefix}/${encodePath(targetSubpath)}`;
   const upstream = await fetchImpl(targetUrl, { method: upstreamMethod });
 
   if (upstream.status === 200) {
@@ -182,7 +240,7 @@ export async function handleSiteProxy(
     if (hasStaticExtension) {
       return textResponse('Not Found', 404);
     }
-    const indexUrl = `${base}/sites/${slug}/index.html`;
+    const indexUrl = `${base}/${target.storePrefix}/index.html`;
     const indexResponse = await fetchImpl(indexUrl, { method: upstreamMethod });
     if (indexResponse.status === 200) {
       return proxyHtml(indexResponse);

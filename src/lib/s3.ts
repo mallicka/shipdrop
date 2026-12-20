@@ -8,11 +8,17 @@ import {
   DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
 import type {
+  ActivateVersionResult,
+  DeletePreviewResult,
   DeleteResult,
+  DeleteVersionResult,
   DeployResult,
+  ListVersionsResult,
   NormalizedFile,
   RenameResult,
   SiteMetadata,
+  SitePreview,
+  SiteVersion,
   StorageConfig,
   TestConnectionResult,
 } from './types.js';
@@ -41,6 +47,65 @@ export class SiteConflictError extends Error {
     super(`A site with slug "${slug}" already exists`);
     this.name = 'SiteConflictError';
   }
+}
+
+export class VersionNotFoundError extends Error {
+  readonly status = 404;
+  constructor(slug: string, versionId: string) {
+    super(`Version "${versionId}" not found for site "${slug}"`);
+    this.name = 'VersionNotFoundError';
+  }
+}
+
+export class VersionActiveError extends Error {
+  readonly status = 400;
+  constructor() {
+    super(
+      'Cannot delete the currently active version. Activate another version first or delete the entire site.'
+    );
+    this.name = 'VersionActiveError';
+  }
+}
+
+export class PreviewNotFoundError extends Error {
+  readonly status = 404;
+  constructor(slug: string, previewId: string) {
+    super(`Preview "${previewId}" not found for site "${slug}"`);
+    this.name = 'PreviewNotFoundError';
+  }
+}
+
+export function computeVersionPublicUrl(
+  config: StorageConfig,
+  slug: string,
+  versionId: string
+): string {
+  return computeScopedPublicUrl(config, slug, `versions/${versionId}`);
+}
+
+export function computePreviewPublicUrl(
+  config: StorageConfig,
+  slug: string,
+  previewId: string
+): string {
+  return computeScopedPublicUrl(config, slug, `previews/${previewId}`);
+}
+
+function computeScopedPublicUrl(
+  config: StorageConfig,
+  slug: string,
+  scoped: string
+): string {
+  const c = normalizeStorageConfig(config);
+  const publicBaseUrl = (c.publicBaseUrl ?? '').trim();
+  if (publicBaseUrl) {
+    return `${publicBaseUrl.replace(/\/+$/, '')}/sites/${slug}/${scoped}/index.html`;
+  }
+  const endpoint = (c.endpoint ?? '').trim();
+  if (endpoint && c.forcePathStyle !== false) {
+    return `${endpoint.replace(/\/+$/, '')}/${c.bucket}/sites/${slug}/${scoped}/index.html`;
+  }
+  return `https://${c.bucket}.s3.${c.region}.amazonaws.com/sites/${slug}/${scoped}/index.html`;
 }
 
 /**
@@ -272,6 +337,206 @@ export interface DeployInput {
   slug: string;
   files: NormalizedFile[];
   env: Record<string, string>;
+  note?: string;
+  source?: 'upload' | 'github';
+  commitSha?: string;
+}
+
+type S3ClientType = ReturnType<typeof createS3Client>;
+
+async function listAllKeys(
+  client: S3ClientType,
+  bucket: string,
+  prefix: string
+): Promise<string[]> {
+  const keys: string[] = [];
+  let continuationToken: string | undefined;
+  do {
+    const response = await client.send(
+      new ListObjectsV2Command({
+        Bucket: bucket,
+        Prefix: prefix,
+        ContinuationToken: continuationToken,
+      })
+    );
+    for (const obj of response.Contents ?? []) {
+      if (obj.Key) keys.push(obj.Key);
+    }
+    continuationToken = response.IsTruncated
+      ? response.NextContinuationToken
+      : undefined;
+  } while (continuationToken);
+  return keys;
+}
+
+async function deleteAllKeys(
+  client: S3ClientType,
+  bucket: string,
+  keys: string[]
+): Promise<number> {
+  if (keys.length === 0) return 0;
+  let deletedCount = 0;
+  for (let i = 0; i < keys.length; i += 1000) {
+    const batch = keys.slice(i, i + 1000);
+    try {
+      await client.send(
+        new DeleteObjectsCommand({
+          Bucket: bucket,
+          Delete: {
+            Objects: batch.map((Key) => ({ Key })),
+            Quiet: false,
+          },
+        })
+      );
+      deletedCount += batch.length;
+    } catch {
+      for (const key of batch) {
+        await client.send(
+          new DeleteObjectCommand({ Bucket: bucket, Key: key })
+        );
+        deletedCount += 1;
+      }
+    }
+  }
+  return deletedCount;
+}
+
+async function getObjectBytes(
+  client: S3ClientType,
+  bucket: string,
+  key: string
+): Promise<{ body: Uint8Array; contentType: string; cacheControl?: string } | null> {
+  try {
+    const object = await client.send(
+      new GetObjectCommand({ Bucket: bucket, Key: key })
+    );
+    return {
+      body: await readBodyAsBytes(object.Body),
+      contentType: object.ContentType || 'application/octet-stream',
+      cacheControl: object.CacheControl,
+    };
+  } catch (error) {
+    const status = (error as { $metadata?: { httpStatusCode?: number } })
+      .$metadata?.httpStatusCode;
+    const name = (error as { name?: string }).name;
+    if (status === 404 || name === 'NoSuchKey' || name === 'NotFound') {
+      return null;
+    }
+    throw error;
+  }
+}
+
+async function readSiteManifest(
+  client: S3ClientType,
+  bucket: string,
+  slug: string
+): Promise<Partial<SiteMetadata> | null> {
+  const object = await getObjectBytes(client, bucket, `sites/${slug}/_shipdrop.json`);
+  if (!object) return null;
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(object.body));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Partial<SiteMetadata>;
+    }
+  } catch {
+    // Invalid manifest is treated as missing.
+  }
+  return null;
+}
+
+function sortVersions(versions: SiteVersion[]): SiteVersion[] {
+  return [...versions].sort((a, b) => b.number - a.number);
+}
+
+function normalizeVersionList(raw: unknown): SiteVersion[] {
+  if (!Array.isArray(raw)) return [];
+  const versions: SiteVersion[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const v = item as Partial<SiteVersion>;
+    if (typeof v.id !== 'string' || !v.id) continue;
+    const number = typeof v.number === 'number' ? v.number : Number(v.id.replace(/^v/, '')) || 1;
+    versions.push({
+      id: v.id,
+      number,
+      createdAt: typeof v.createdAt === 'string' ? v.createdAt : new Date(0).toISOString(),
+      fileCount: typeof v.fileCount === 'number' ? v.fileCount : 0,
+      totalBytes: typeof v.totalBytes === 'number' ? v.totalBytes : 0,
+      envKeys: Array.isArray(v.envKeys) ? v.envKeys.map(String) : [],
+      source: v.source === 'github' ? 'github' : v.source === 'upload' ? 'upload' : undefined,
+      note: typeof v.note === 'string' ? v.note : undefined,
+      commitSha: typeof v.commitSha === 'string' ? v.commitSha : undefined,
+      publicUrl: typeof v.publicUrl === 'string' ? v.publicUrl : '',
+    });
+  }
+  return sortVersions(versions);
+}
+
+function buildFileMap(
+  files: NormalizedFile[],
+  env: Record<string, string>
+): Map<string, Uint8Array> {
+  const encoder = new TextEncoder();
+  const fileMap = new Map<string, Uint8Array>();
+  for (const file of files) {
+    if (isHtmlPath(file.path)) {
+      const html = new TextDecoder().decode(file.data);
+      const injected = injectEnvIntoHtml(html, env);
+      fileMap.set(file.path, encoder.encode(injected));
+    } else {
+      fileMap.set(file.path, file.data);
+    }
+  }
+  // Always write env.js at the site root, overwriting any uploaded file of that name.
+  fileMap.set('env.js', encoder.encode(generateEnvJs(env)));
+  return fileMap;
+}
+
+async function putFileMap(
+  client: S3ClientType,
+  bucket: string,
+  prefix: string,
+  fileMap: Map<string, Uint8Array>
+): Promise<void> {
+  const uploads: Promise<unknown>[] = [];
+  for (const [path, data] of fileMap) {
+    uploads.push(
+      client.send(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: `${prefix}${path}`,
+          Body: data,
+          ContentType: getContentType(path),
+          CacheControl: getCacheControl(path),
+        })
+      )
+    );
+  }
+  await Promise.all(uploads);
+}
+
+async function writeManifest(
+  client: S3ClientType,
+  bucket: string,
+  slug: string,
+  manifest: SiteMetadata
+): Promise<void> {
+  await client.send(
+    new PutObjectCommand({
+      Bucket: bucket,
+      Key: `sites/${slug}/_shipdrop.json`,
+      Body: new TextEncoder().encode(JSON.stringify(manifest, null, 2)),
+      ContentType: 'application/json; charset=utf-8',
+      CacheControl: 'no-cache',
+    })
+  );
+}
+
+function isRootLiveObject(relative: string): boolean {
+  if (relative === '_shipdrop.json') return false;
+  if (relative.startsWith('versions/')) return false;
+  if (relative.startsWith('previews/')) return false;
+  return true;
 }
 
 export async function deploySite(
@@ -284,60 +549,65 @@ export async function deploySite(
   const env = input.env ?? {};
   const createdAt = new Date().toISOString();
   const envKeys = Object.keys(env);
-  const encoder = new TextEncoder();
 
   try {
-    const fileMap = new Map<string, Uint8Array>();
-    for (const file of input.files) {
-      if (isHtmlPath(file.path)) {
-        const html = new TextDecoder().decode(file.data);
-        const injected = injectEnvIntoHtml(html, env);
-        fileMap.set(file.path, encoder.encode(injected));
-      } else {
-        fileMap.set(file.path, file.data);
-      }
-    }
-    // Always write env.js at the site root, overwriting any uploaded file of that name.
-    fileMap.set('env.js', encoder.encode(generateEnvJs(env)));
-
-    let totalBytes = 0;
-    const uploads: Promise<unknown>[] = [];
-    for (const [path, data] of fileMap) {
-      totalBytes += data.byteLength;
-      uploads.push(
-        client.send(
-          new PutObjectCommand({
-            Bucket: bucket,
-            Key: `sites/${slug}/${path}`,
-            Body: data,
-            ContentType: getContentType(path),
-            CacheControl: getCacheControl(path),
-          })
-        )
-      );
-    }
-
-    await Promise.all(uploads);
-
+    const existing = await readSiteManifest(client, bucket, slug);
+    const existingVersions = normalizeVersionList(existing?.versions);
+    const nextNumber =
+      existingVersions.reduce((max, v) => Math.max(max, v.number), 0) + 1;
+    const versionId = `v${nextNumber}`;
     const publicUrl = computePublicUrl(config, slug);
+    const fileMap = buildFileMap(input.files, env);
+    let totalBytes = 0;
+    for (const data of fileMap.values()) totalBytes += data.byteLength;
+
+    // Upload to the immutable version snapshot and to the live root.
+    await Promise.all([
+      putFileMap(client, bucket, `sites/${slug}/versions/${versionId}/`, fileMap),
+      putFileMap(client, bucket, `sites/${slug}/`, fileMap),
+    ]);
+
+    // Remove stale live root files, keeping versions/, previews/ and manifest.
+    const rootKeys = await listAllKeys(client, bucket, `sites/${slug}/`);
+    const keep = new Set(
+      Array.from(fileMap.keys())
+        .map((path) => `sites/${slug}/${path}`)
+        .concat([`sites/${slug}/_shipdrop.json`])
+    );
+    const stale = rootKeys.filter((key) => {
+      const relative = key.slice(`sites/${slug}/`.length);
+      return isRootLiveObject(relative) && !keep.has(key);
+    });
+    await deleteAllKeys(client, bucket, stale);
+
+    const version: SiteVersion = {
+      id: versionId,
+      number: nextNumber,
+      createdAt,
+      fileCount: fileMap.size,
+      totalBytes,
+      envKeys,
+      source: input.source ?? 'upload',
+      note: input.note,
+      commitSha: input.commitSha,
+      publicUrl: computeVersionPublicUrl(config, slug, versionId),
+    };
+    const versions = sortVersions([version, ...existingVersions]);
+
     const manifest: SiteMetadata = {
       slug,
       createdAt,
+      updatedAt: createdAt,
       fileCount: fileMap.size,
       envKeys,
       totalBytes,
       publicUrl,
+      activeVersion: versionId,
+      versionCount: versions.length,
+      versions,
     };
 
-    await client.send(
-      new PutObjectCommand({
-        Bucket: bucket,
-        Key: `sites/${slug}/_shipdrop.json`,
-        Body: encoder.encode(JSON.stringify(manifest, null, 2)),
-        ContentType: 'application/json; charset=utf-8',
-        CacheControl: 'no-cache',
-      })
-    );
+    await writeManifest(client, bucket, slug, manifest);
 
     return {
       ok: true,
@@ -347,6 +617,10 @@ export async function deploySite(
       totalBytes,
       envKeys,
       createdAt,
+      versionId,
+      activeVersion: versionId,
+      versionCount: versions.length,
+      versions,
     };
   } finally {
     client.destroy();
@@ -412,12 +686,19 @@ export async function listSites(config: StorageConfig): Promise<SiteMetadata[]> 
             );
             const text = await readBodyAsString(response.Body);
             const parsed = JSON.parse(text) as Partial<SiteMetadata>;
-            return {
+            const versions = normalizeVersionList(parsed.versions).map((v) => ({
+              ...v,
+              publicUrl:
+                v.publicUrl || computeVersionPublicUrl(config, slug, v.id),
+            }));
+            const result: SiteMetadata = {
               slug,
               createdAt:
                 typeof parsed.createdAt === 'string' && parsed.createdAt
                   ? parsed.createdAt
                   : fallbackCreated,
+              updatedAt:
+                typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
               fileCount:
                 typeof parsed.fileCount === 'number'
                   ? parsed.fileCount
@@ -434,6 +715,15 @@ export async function listSites(config: StorageConfig): Promise<SiteMetadata[]> 
                   ? ensureIndexHtmlUrl(parsed.publicUrl)
                   : computePublicUrl(config, slug),
             };
+            if (versions.length > 0) {
+              result.versions = versions;
+              result.versionCount = versions.length;
+              result.activeVersion =
+                typeof parsed.activeVersion === 'string' && parsed.activeVersion
+                  ? parsed.activeVersion
+                  : versions[0].id;
+            }
+            return result;
           } catch {
             // Fall through to graceful fallback below.
           }
@@ -589,16 +879,46 @@ export async function renameSite(
         try {
           const manifest = JSON.parse(decoder.decode(bodyBytes)) as Record<string, unknown>;
           if (manifest && typeof manifest === 'object' && !Array.isArray(manifest)) {
-            const updated = {
+            const rawVersions = Array.isArray(manifest.versions)
+              ? (manifest.versions as Array<Record<string, unknown>>)
+              : undefined;
+            const versions = rawVersions?.map((v) => {
+              const id = typeof v.id === 'string' ? v.id : String(v.number ?? 1);
+              return {
+                ...v,
+                publicUrl:
+                  typeof v.id === 'string'
+                    ? computeVersionPublicUrl(config, newSlug, v.id)
+                    : computeVersionPublicUrl(config, newSlug, `v${id}`),
+              };
+            });
+            const updated: Record<string, unknown> = {
               ...manifest,
               slug: newSlug,
               publicUrl,
               updatedAt,
             };
+            if (versions) updated.versions = versions;
             bodyBytes = encoder.encode(JSON.stringify(updated, null, 2));
           }
         } catch {
           // Keep the original manifest bytes if they are not valid JSON.
+        }
+      } else if (rest.endsWith('_shipdrop_preview.json')) {
+        try {
+          const meta = JSON.parse(decoder.decode(bodyBytes)) as Record<string, unknown>;
+          if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+            const id = typeof meta.id === 'string' ? meta.id : 'preview';
+            const updated = {
+              ...meta,
+              slug: newSlug,
+              publicUrl: computePreviewPublicUrl(config, newSlug, id),
+              updatedAt,
+            };
+            bodyBytes = encoder.encode(JSON.stringify(updated, null, 2));
+          }
+        } catch {
+          // Keep the original preview metadata bytes if invalid JSON.
         }
       }
 
@@ -643,6 +963,438 @@ export async function renameSite(
       movedCount,
       updatedAt,
     };
+  } finally {
+    client.destroy();
+  }
+}
+
+function isSafeVersionId(id: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(id);
+}
+
+async function listLegacyLiveFiles(
+  client: S3ClientType,
+  bucket: string,
+  slug: string
+): Promise<{ count: number; bytes: number }> {
+  const keys = await listAllKeys(client, bucket, `sites/${slug}/`);
+  let count = 0;
+  let bytes = 0;
+  for (const key of keys) {
+    const relative = key.slice(`sites/${slug}/`.length);
+    if (!isRootLiveObject(relative)) continue;
+    count += 1;
+  }
+  return { count, bytes };
+}
+
+export async function listSiteVersions(
+  config: StorageConfig,
+  slug: string
+): Promise<ListVersionsResult> {
+  const client = createS3Client(config);
+  const bucket = config.bucket;
+  try {
+    const manifest = await readSiteManifest(client, bucket, slug);
+    let versions = normalizeVersionList(manifest?.versions);
+
+    if (versions.length === 0) {
+      const allKeys = await listAllKeys(client, bucket, `sites/${slug}/`);
+      const rootKeys = allKeys.filter((key) =>
+        isRootLiveObject(key.slice(`sites/${slug}/`.length))
+      );
+      if (rootKeys.length === 0) {
+        throw new SiteNotFoundError(slug);
+      }
+      const legacyCount =
+        typeof manifest?.fileCount === 'number'
+          ? manifest.fileCount
+          : rootKeys.length;
+      const legacyBytes =
+        typeof manifest?.totalBytes === 'number'
+          ? manifest.totalBytes
+          : 0;
+      const legacy: SiteVersion = {
+        id: 'v1',
+        number: 1,
+        createdAt:
+          typeof manifest?.createdAt === 'string' && manifest.createdAt
+            ? manifest.createdAt
+            : new Date().toISOString(),
+        fileCount: legacyCount,
+        totalBytes: legacyBytes,
+        envKeys: Array.isArray(manifest?.envKeys)
+          ? manifest.envKeys.map(String)
+          : [],
+        source: 'upload',
+        note: 'Legacy deployment',
+        publicUrl: computeVersionPublicUrl(config, slug, 'v1'),
+      };
+      versions = [legacy];
+    }
+
+    const activeVersion =
+      typeof manifest?.activeVersion === 'string' &&
+      manifest.activeVersion &&
+      versions.some((v) => v.id === manifest.activeVersion)
+        ? manifest.activeVersion
+        : versions[0]?.id ?? null;
+
+    return { ok: true, slug, activeVersion, versions };
+  } finally {
+    client.destroy();
+  }
+}
+
+export async function activateSiteVersion(
+  config: StorageConfig,
+  slug: string,
+  versionId: string
+): Promise<ActivateVersionResult> {
+  if (!isSafeVersionId(versionId)) {
+    throw new VersionNotFoundError(slug, versionId);
+  }
+  const client = createS3Client(config);
+  const bucket = config.bucket;
+  try {
+    const versionPrefix = `sites/${slug}/versions/${versionId}/`;
+    const versionKeys = await listAllKeys(client, bucket, versionPrefix);
+    if (versionKeys.length === 0) {
+      throw new VersionNotFoundError(slug, versionId);
+    }
+
+    const copiedRootKeys = new Set<string>();
+    for (const key of versionKeys) {
+      const relative = key.slice(versionPrefix.length);
+      if (!relative) continue;
+      const object = await getObjectBytes(client, bucket, key);
+      if (!object) continue;
+      await client.send(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: `sites/${slug}/${relative}`,
+          Body: object.body,
+          ContentType: object.contentType,
+          CacheControl: object.cacheControl || getCacheControl(relative),
+        })
+      );
+      copiedRootKeys.add(`sites/${slug}/${relative}`);
+    }
+
+    // Remove stale live root files, never touching versions/, previews/ or manifest.
+    const rootKeys = await listAllKeys(client, bucket, `sites/${slug}/`);
+    const stale = rootKeys.filter((key) => {
+      const relative = key.slice(`sites/${slug}/`.length);
+      return isRootLiveObject(relative) && !copiedRootKeys.has(key);
+    });
+    await deleteAllKeys(client, bucket, stale);
+
+    const existingManifest = await readSiteManifest(client, bucket, slug);
+    let versions = normalizeVersionList(existingManifest?.versions);
+    if (versions.length === 0) {
+      versions = [
+        {
+          id: versionId,
+          number: 1,
+          createdAt: new Date().toISOString(),
+          fileCount: copiedRootKeys.size,
+          totalBytes: 0,
+          envKeys: [],
+          source: 'upload',
+          publicUrl: computeVersionPublicUrl(config, slug, versionId),
+        },
+      ];
+    }
+    if (!versions.some((v) => v.id === versionId)) {
+      throw new VersionNotFoundError(slug, versionId);
+    }
+    const target = versions.find((v) => v.id === versionId)!;
+    const updatedAt = new Date().toISOString();
+    const publicUrl = computePublicUrl(config, slug);
+    const manifest: SiteMetadata = {
+      slug,
+      createdAt:
+        typeof existingManifest?.createdAt === 'string' && existingManifest.createdAt
+          ? existingManifest.createdAt
+          : target.createdAt,
+      updatedAt,
+      fileCount: target.fileCount,
+      envKeys: target.envKeys,
+      totalBytes: target.totalBytes,
+      publicUrl,
+      activeVersion: versionId,
+      versionCount: versions.length,
+      versions,
+    };
+    await writeManifest(client, bucket, slug, manifest);
+
+    return {
+      ok: true,
+      slug,
+      activeVersion: versionId,
+      publicUrl,
+      versions,
+    };
+  } finally {
+    client.destroy();
+  }
+}
+
+export async function deleteSiteVersion(
+  config: StorageConfig,
+  slug: string,
+  versionId: string
+): Promise<DeleteVersionResult> {
+  if (!isSafeVersionId(versionId)) {
+    throw new VersionNotFoundError(slug, versionId);
+  }
+  const client = createS3Client(config);
+  const bucket = config.bucket;
+  try {
+    const manifest = await readSiteManifest(client, bucket, slug);
+    const versions = normalizeVersionList(manifest?.versions);
+    const activeVersion =
+      typeof manifest?.activeVersion === 'string'
+        ? manifest.activeVersion
+        : versions[0]?.id;
+    const versionPrefix = `sites/${slug}/versions/${versionId}/`;
+    const keys = await listAllKeys(client, bucket, versionPrefix);
+    const known = versions.find((v) => v.id === versionId);
+    if (!known && keys.length === 0) {
+      throw new VersionNotFoundError(slug, versionId);
+    }
+    if (activeVersion === versionId) {
+      throw new VersionActiveError();
+    }
+    const deletedCount = await deleteAllKeys(client, bucket, keys);
+    const remaining = versions.filter((v) => v.id !== versionId);
+    if (manifest) {
+      const updatedAt = new Date().toISOString();
+      const nextManifest: SiteMetadata = {
+        slug,
+        createdAt:
+          typeof manifest.createdAt === 'string' && manifest.createdAt
+            ? manifest.createdAt
+            : updatedAt,
+        updatedAt,
+        fileCount:
+          typeof manifest.fileCount === 'number' ? manifest.fileCount : 0,
+        envKeys: Array.isArray(manifest.envKeys) ? manifest.envKeys.map(String) : [],
+        totalBytes:
+          typeof manifest.totalBytes === 'number' ? manifest.totalBytes : 0,
+        publicUrl:
+          typeof manifest.publicUrl === 'string' && manifest.publicUrl
+            ? manifest.publicUrl
+            : computePublicUrl(config, slug),
+        activeVersion,
+        versionCount: remaining.length,
+        versions: remaining,
+      };
+      await writeManifest(client, bucket, slug, nextManifest);
+    }
+    return {
+      ok: true,
+      slug,
+      deletedVersionId: versionId,
+      deletedCount,
+      versions: remaining,
+    };
+  } finally {
+    client.destroy();
+  }
+}
+
+export interface DeployPreviewInput {
+  slug: string;
+  previewId: string;
+  files: NormalizedFile[];
+  env: Record<string, string>;
+  branch?: string;
+  prNumber?: number;
+  commitSha?: string;
+}
+
+export async function deployPreview(
+  config: StorageConfig,
+  input: DeployPreviewInput
+): Promise<SitePreview> {
+  const previewId = sanitizeSlugClient(input.previewId);
+  if (!previewId) {
+    throw new StorageConfigError('previewId contains no valid characters');
+  }
+  const client = createS3Client(config);
+  const bucket = config.bucket;
+  const slug = input.slug;
+  const env = input.env ?? {};
+  const now = new Date().toISOString();
+  const encoder = new TextEncoder();
+  try {
+    const prefix = `sites/${slug}/previews/${previewId}/`;
+    const metaKey = `${prefix}_shipdrop_preview.json`;
+    let existing: Partial<SitePreview> | null = null;
+    const existingObj = await getObjectBytes(client, bucket, metaKey);
+    if (existingObj) {
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(existingObj.body));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          existing = parsed as Partial<SitePreview>;
+        }
+      } catch {
+        existing = null;
+      }
+    }
+
+    const fileMap = buildFileMap(input.files, env);
+    let totalBytes = 0;
+    for (const data of fileMap.values()) totalBytes += data.byteLength;
+    await putFileMap(client, bucket, prefix, fileMap);
+
+    const keys = await listAllKeys(client, bucket, prefix);
+    const keep = new Set(
+      Array.from(fileMap.keys())
+        .map((path) => `${prefix}${path}`)
+        .concat([metaKey])
+    );
+    const stale = keys.filter((key) => !keep.has(key));
+    await deleteAllKeys(client, bucket, stale);
+
+    const preview: SitePreview = {
+      id: previewId,
+      slug,
+      createdAt:
+        typeof existing?.createdAt === 'string' && existing.createdAt
+          ? existing.createdAt
+          : now,
+      updatedAt: existing ? now : undefined,
+      fileCount: fileMap.size,
+      totalBytes,
+      branch: input.branch,
+      prNumber: input.prNumber,
+      commitSha: input.commitSha,
+      publicUrl: computePreviewPublicUrl(config, slug, previewId),
+    };
+    await client.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: metaKey,
+        Body: encoder.encode(JSON.stringify(preview, null, 2)),
+        ContentType: 'application/json; charset=utf-8',
+        CacheControl: 'no-cache',
+      })
+    );
+    return preview;
+  } finally {
+    client.destroy();
+  }
+}
+
+function sanitizeSlugClient(input: string): string {
+  return input
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 63)
+    .replace(/-+$/, '');
+}
+
+export async function listPreviews(
+  config: StorageConfig,
+  slug: string
+): Promise<SitePreview[]> {
+  const client = createS3Client(config);
+  const bucket = config.bucket;
+  const prefix = `sites/${slug}/previews/`;
+  try {
+    const keys = await listAllKeys(client, bucket, prefix);
+    if (keys.length === 0) return [];
+    const byId = new Map<string, { keys: string[] }>();
+    for (const key of keys) {
+      const rest = key.slice(prefix.length);
+      const slash = rest.indexOf('/');
+      if (slash <= 0) continue;
+      const id = rest.slice(0, slash);
+      const entry = byId.get(id) ?? { keys: [] };
+      entry.keys.push(key);
+      byId.set(id, entry);
+    }
+    const previews: SitePreview[] = [];
+    for (const [id, info] of byId) {
+      const metaKey = `${prefix}${id}/_shipdrop_preview.json`;
+      let preview: SitePreview | null = null;
+      const metaObj = await getObjectBytes(client, bucket, metaKey);
+      if (metaObj) {
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(metaObj.body));
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            preview = {
+              id: typeof parsed.id === 'string' ? parsed.id : id,
+              slug,
+              createdAt:
+                typeof parsed.createdAt === 'string'
+                  ? parsed.createdAt
+                  : new Date().toISOString(),
+              updatedAt:
+                typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
+              fileCount:
+                typeof parsed.fileCount === 'number'
+                  ? parsed.fileCount
+                  : Math.max(0, info.keys.length - 1),
+              totalBytes:
+                typeof parsed.totalBytes === 'number' ? parsed.totalBytes : 0,
+              branch: typeof parsed.branch === 'string' ? parsed.branch : undefined,
+              prNumber:
+                typeof parsed.prNumber === 'number' ? parsed.prNumber : undefined,
+              commitSha:
+                typeof parsed.commitSha === 'string' ? parsed.commitSha : undefined,
+              publicUrl: computePreviewPublicUrl(config, slug, id),
+            };
+          }
+        } catch {
+          preview = null;
+        }
+      }
+      if (!preview) {
+        preview = {
+          id,
+          slug,
+          createdAt: new Date().toISOString(),
+          fileCount: Math.max(0, info.keys.length - 1),
+          totalBytes: 0,
+          publicUrl: computePreviewPublicUrl(config, slug, id),
+        };
+      }
+      previews.push(preview);
+    }
+    previews.sort((a, b) => {
+      const at = Date.parse(a.updatedAt || a.createdAt);
+      const bt = Date.parse(b.updatedAt || b.createdAt);
+      if (Number.isNaN(at) || Number.isNaN(bt)) return b.id.localeCompare(a.id);
+      return bt - at;
+    });
+    return previews;
+  } finally {
+    client.destroy();
+  }
+}
+
+export async function deletePreview(
+  config: StorageConfig,
+  slug: string,
+  previewId: string
+): Promise<DeletePreviewResult> {
+  const safeId = sanitizeSlugClient(previewId);
+  if (!safeId) {
+    throw new StorageConfigError('previewId contains no valid characters');
+  }
+  const client = createS3Client(config);
+  const bucket = config.bucket;
+  try {
+    const prefix = `sites/${slug}/previews/${safeId}/`;
+    const keys = await listAllKeys(client, bucket, prefix);
+    const deletedCount = await deleteAllKeys(client, bucket, keys);
+    return { ok: true, slug, previewId: safeId, deletedCount };
   } finally {
     client.destroy();
   }

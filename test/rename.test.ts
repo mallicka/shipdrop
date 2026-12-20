@@ -268,7 +268,7 @@ describe('PATCH /api/sites/:slug and POST /api/sites/:slug/rename', () => {
     expect(data.oldSlug).toBe('old-site');
     expect(data.slug).toBe('new-site');
     expect(data.publicUrl).toBe('https://cdn.example.com/sites/new-site/index.html');
-    expect(data.movedCount).toBe(3);
+    expect(data.movedCount).toBe(5);
     expect(Number.isNaN(Date.parse(data.updatedAt))).toBe(false);
     expect(mock.listKeys().some((k) => k.startsWith('sites/old-site/'))).toBe(false);
 

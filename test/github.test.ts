@@ -1,0 +1,637 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { zipSync, strToU8 } from 'fflate';
+import { createApp } from '../src/app';
+import {
+  commitWorkflowFile,
+  detectFramework,
+  detectGithubRepo,
+  dispatchGithubWorkflow,
+  exchangeGithubCode,
+  fetchGithubUser,
+  generateShipDropWorkflow,
+  getGithubRunLogs,
+  listGithubRepos,
+  listGithubWorkflowRuns,
+  readGithubSession,
+  sealGithubSession,
+  type FetchLike,
+} from '../src/lib/github';
+import type { RuntimeEnv } from '../src/lib/env';
+
+const SECRET = 'github-oauth-test-secret-1234567890-abcdef';
+
+function makeEnv(overrides: Partial<RuntimeEnv> = {}): RuntimeEnv {
+  return {
+    NODE_ENV: 'test',
+    SHIPDROP_REQUIRE_AUTH: 'false',
+    BETTER_AUTH_SECRET: SECRET,
+    GITHUB_OAUTH_SECRET: SECRET,
+    ...overrides,
+  };
+}
+
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
+}
+
+function setCookiesFrom(res: Response): string[] {
+  const headers = res.headers as Headers & { getSetCookie?: () => string[] };
+  if (typeof headers.getSetCookie === 'function') return headers.getSetCookie();
+  const single = res.headers.get('set-cookie');
+  return single ? [single] : [];
+}
+
+describe('detectFramework', () => {
+  test('detects package managers from lock files', () => {
+    const nextPkg = { dependencies: { next: '14.0.0' } };
+    expect(detectFramework(nextPkg, ['package.json', 'bun.lock']).packageManager).toBe('bun');
+    expect(detectFramework(nextPkg, ['package.json', 'bun.lockb']).packageManager).toBe('bun');
+    expect(detectFramework(nextPkg, ['package.json', 'pnpm-lock.yaml']).packageManager).toBe('pnpm');
+    expect(detectFramework(nextPkg, ['package.json', 'yarn.lock']).packageManager).toBe('yarn');
+    expect(detectFramework(nextPkg, ['package.json', 'package-lock.json']).packageManager).toBe('npm');
+  });
+
+  test('detects Next.js static export', () => {
+    const result = detectFramework({ dependencies: { next: '14.2.0', react: '18' } }, ['package.json']);
+    expect(result.framework).toBe('nextjs');
+    expect(result.label).toBe('Next.js (Static Export)');
+    expect(result.outputDir).toBe('out');
+    expect(result.installCommand).toBe('npm install');
+    expect(result.buildCommand).toBe('npm run build');
+    expect(result.notes.length).toBeGreaterThan(0);
+  });
+
+  test('detects Astro, SvelteKit, Nuxt, CRA and Vite with their output dirs and commands', () => {
+    const astro = detectFramework({ devDependencies: { astro: '4' } }, ['package.json']);
+    expect(astro.framework).toBe('astro');
+    expect(astro.outputDir).toBe('dist');
+    expect(astro.buildCommand).toBe('npm run build');
+
+    const svelte = detectFramework({ devDependencies: { '@sveltejs/kit': '2' } }, ['package.json', 'pnpm-lock.yaml']);
+    expect(svelte.framework).toBe('sveltekit');
+    expect(svelte.label).toBe('SvelteKit');
+    expect(svelte.outputDir).toBe('build');
+    expect(svelte.packageManager).toBe('pnpm');
+    expect(svelte.installCommand).toBe('pnpm install');
+    expect(svelte.buildCommand).toBe('pnpm run build');
+
+    const nuxt = detectFramework({ dependencies: { nuxt: '3' } }, ['package.json', 'yarn.lock']);
+    expect(nuxt.framework).toBe('nuxt');
+    expect(nuxt.outputDir).toBe('.output/public');
+    expect(nuxt.buildCommand).toBe('yarn run generate');
+
+    const nuxtNpm = detectFramework({ dependencies: { nuxt: '3' } }, ['package.json', 'bun.lock']);
+    expect(nuxtNpm.buildCommand).toBe('bun run generate');
+
+    const cra = detectFramework({ dependencies: { 'react-scripts': '5' } }, ['package.json']);
+    expect(cra.framework).toBe('cra');
+    expect(cra.label).toBe('Create React App');
+    expect(cra.outputDir).toBe('build');
+
+    const vite = detectFramework({ devDependencies: { vite: '5' } }, ['package.json']);
+    expect(vite.framework).toBe('vite');
+    expect(vite.outputDir).toBe('dist');
+    expect(vite.label).toBe('Vite');
+  });
+
+  test('detects config files when package.json is missing and falls back to static HTML', () => {
+    const astroConfig = detectFramework(null, ['astro.config.mjs', 'index.html']);
+    expect(astroConfig.framework).toBe('astro');
+    const viteConfig = detectFramework(null, ['vite.config.ts']);
+    expect(viteConfig.framework).toBe('vite');
+    const staticSite = detectFramework(null, ['index.html', 'styles.css']);
+    expect(staticSite.framework).toBe('static');
+    expect(staticSite.label).toBe('Static HTML');
+    expect(staticSite.installCommand).toBe('');
+    expect(staticSite.buildCommand).toBe('');
+    expect(staticSite.outputDir).toBe('.');
+  });
+});
+
+describe('GitHub session cookie encryption', () => {
+  test('seals and reads a session payload with AES-GCM and rejects tampering or wrong secrets', async () => {
+    const payload = {
+      accessToken: 'gho_secret_token',
+      user: { login: 'octocat', name: 'The Octocat', avatarUrl: 'https://example.com/a.png' },
+    };
+    const token = await sealGithubSession(SECRET, payload);
+    expect(token.startsWith('v1.')).toBe(true);
+    const read = await readGithubSession(SECRET, token);
+    expect(read?.accessToken).toBe('gho_secret_token');
+    expect(read?.user.login).toBe('octocat');
+    expect(read?.user.name).toBe('The Octocat');
+
+    expect(await readGithubSession('other-secret-value', token)).toBeNull();
+    expect(await readGithubSession(SECRET, token.slice(0, -2) + 'xx')).toBeNull();
+    expect(await readGithubSession(SECRET, null)).toBeNull();
+    expect(await readGithubSession(SECRET, 'garbage')).toBeNull();
+  });
+});
+
+describe('generateShipDropWorkflow', () => {
+  test('generates a complete workflow with versioning, live sync, previews and secrets', () => {
+    const workflow = generateShipDropWorkflow({
+      slug: 'my-site',
+      branch: 'main',
+      installCommand: 'npm install',
+      buildCommand: 'npm run build',
+      outputDir: 'dist',
+      enablePreviews: true,
+      shipdropUrl: 'https://ship.example.com',
+    });
+    expect(workflow.path).toBe('.github/workflows/shipdrop.yml');
+    const yaml = workflow.yaml;
+    expect(yaml).toContain('name: ShipDrop Deploy');
+    expect(yaml).toContain('push:');
+    expect(yaml).toContain('- "main"');
+    expect(yaml).toContain('workflow_dispatch:');
+    expect(yaml).toContain('pull_request:');
+    expect(yaml).toContain('contents: read');
+    expect(yaml).toContain('pull-requests: write');
+    expect(yaml).toContain('actions/checkout@v4');
+    expect(yaml).toContain('actions/setup-node@v4');
+    expect(yaml).toContain('node-version: "22"');
+    expect(yaml).not.toContain('oven-sh/setup-bun');
+    expect(yaml).toContain('run: "npm install"');
+    expect(yaml).toContain('run: "npm run build"');
+    expect(yaml).toContain('sites/my-site/versions/v-${{ github.run_number }}-${{ github.sha }}/');
+    expect(yaml).toContain('sites/my-site/');
+    expect(yaml).toContain('--exclude "versions/*"');
+    expect(yaml).toContain('--exclude "previews/*"');
+    expect(yaml).toContain('sites/my-site/previews/pr-${{ github.event.pull_request.number }}/');
+    expect(yaml).toContain('Comment preview URL on pull request');
+    expect(yaml).toContain('https://ship.example.com/sites/my-site/previews/pr-');
+    for (const secret of [
+      'SHIPDROP_S3_ENDPOINT',
+      'SHIPDROP_S3_BUCKET',
+      'SHIPDROP_S3_REGION',
+      'SHIPDROP_S3_ACCESS_KEY_ID',
+      'SHIPDROP_S3_SECRET_ACCESS_KEY',
+    ]) {
+      expect(yaml).toContain(`secrets.${secret}`);
+      expect(workflow.requiredSecrets.some((s) => s.name === secret)).toBe(true);
+    }
+  });
+
+  test('adds Bun setup when commands use bun and omits previews when disabled', () => {
+    const workflow = generateShipDropWorkflow({
+      slug: 'bun-site',
+      branch: 'release',
+      installCommand: 'bun install',
+      buildCommand: 'bun run build',
+      outputDir: 'out',
+      enablePreviews: false,
+    });
+    expect(workflow.yaml).toContain('oven-sh/setup-bun@v2');
+    expect(workflow.yaml).not.toContain('pull_request:');
+    expect(workflow.yaml).not.toContain('sites/bun-site/previews/');
+    expect(workflow.yaml).toContain('- "release"');
+    expect(workflow.yaml).toContain('out');
+  });
+});
+
+describe('GitHub API helpers with injected fetch', () => {
+  test('exchangeGithubCode exchanges a code for a token and surfaces errors', async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchImpl: FetchLike = async (url, init) => {
+      calls.push({ url: String(url), init });
+      return jsonResponse({ access_token: 'gho_abc' });
+    };
+    const token = await exchangeGithubCode({
+      clientId: 'cid',
+      clientSecret: 'csecret',
+      code: 'code123',
+      redirectUri: 'http://localhost/api/github/callback',
+      fetchImpl,
+    });
+    expect(token).toBe('gho_abc');
+    expect(calls[0].url).toBe('https://github.com/login/oauth/access_token');
+    const body = JSON.parse(String(calls[0].init?.body));
+    expect(body).toEqual({
+      client_id: 'cid',
+      client_secret: 'csecret',
+      code: 'code123',
+      redirect_uri: 'http://localhost/api/github/callback',
+    });
+
+    const failing: FetchLike = async () => jsonResponse({ error: 'bad_verification_code', error_description: 'Bad code' }, 200);
+    await expect(
+      exchangeGithubCode({
+        clientId: 'cid',
+        clientSecret: 'csecret',
+        code: 'bad',
+        redirectUri: 'http://localhost/cb',
+        fetchImpl: failing,
+      })
+    ).rejects.toThrow('Bad code');
+  });
+
+  test('fetchGithubUser and listGithubRepos map API responses to compact objects', async () => {
+    const fetchImpl: FetchLike = async (url) => {
+      if (String(url).includes('/user/repos')) {
+        return jsonResponse([
+          {
+            full_name: 'acme/site',
+            owner: { login: 'acme' },
+            name: 'site',
+            default_branch: 'main',
+            private: false,
+            updated_at: '2026-01-01T00:00:00Z',
+            html_url: 'https://github.com/acme/site',
+          },
+        ]);
+      }
+      return jsonResponse({ login: 'octocat', name: 'Octo', avatar_url: 'https://a/b.png' });
+    };
+    const user = await fetchGithubUser('tok', fetchImpl);
+    expect(user).toEqual({ login: 'octocat', name: 'Octo', avatarUrl: 'https://a/b.png' });
+
+    const repos = await listGithubRepos('tok', fetchImpl);
+    expect(repos).toEqual([
+      {
+        fullName: 'acme/site',
+        owner: 'acme',
+        name: 'site',
+        defaultBranch: 'main',
+        private: false,
+        updatedAt: '2026-01-01T00:00:00Z',
+        htmlUrl: 'https://github.com/acme/site',
+      },
+    ]);
+  });
+
+  test('detectGithubRepo reads the root listing and decodes package.json', async () => {
+    const pkg = { dependencies: { vite: '5.0.0' } };
+    const encoded = Buffer.from(JSON.stringify(pkg)).toString('base64');
+    const fetchImpl: FetchLike = async (url) => {
+      const u = String(url);
+      if (u.includes('/contents/package.json')) {
+        return jsonResponse({ content: encoded, encoding: 'base64' });
+      }
+      if (u.includes('/contents')) {
+        return jsonResponse([{ name: 'package.json' }, { name: 'vite.config.ts' }]);
+      }
+      return jsonResponse({}, 404);
+    };
+    const detection = await detectGithubRepo('tok', 'acme', 'site', fetchImpl);
+    expect(detection.framework).toBe('vite');
+    expect(detection.outputDir).toBe('dist');
+  });
+
+  test('commitWorkflowFile creates a new file and updates using the existing sha', async () => {
+    const puts: Array<{ url: string; body: Record<string, unknown> }> = [];
+    let existing = false;
+    const fetchImpl: FetchLike = async (url, init) => {
+      const u = String(url);
+      if (init?.method === 'PUT') {
+        puts.push({ url: u, body: JSON.parse(String(init.body)) });
+        return jsonResponse({ content: { sha: existing ? 'new-sha' : 'created-sha' } }, existing ? 200 : 201);
+      }
+      if (existing && u.includes('contents/.github/workflows/shipdrop.yml')) {
+        return jsonResponse({ sha: 'old-sha' });
+      }
+      return jsonResponse({ message: 'Not Found' }, 404);
+    };
+
+    const created = await commitWorkflowFile({
+      accessToken: 'tok',
+      owner: 'acme',
+      repo: 'site',
+      branch: 'main',
+      yaml: 'name: ShipDrop Deploy\n',
+      fetchImpl,
+    });
+    expect(created.ok).toBe(true);
+    expect(created.updated).toBe(false);
+    expect(created.path).toBe('.github/workflows/shipdrop.yml');
+    expect(created.sha).toBe('created-sha');
+    expect(puts[0].url).toContain('/repos/acme/site/contents/.github/workflows/shipdrop.yml');
+    expect(puts[0].body.branch).toBe('main');
+    expect(puts[0].body.sha).toBeUndefined();
+    expect(Buffer.from(String(puts[0].body.content), 'base64').toString('utf8')).toBe(
+      'name: ShipDrop Deploy\n'
+    );
+
+    existing = true;
+    const updated = await commitWorkflowFile({
+      accessToken: 'tok',
+      owner: 'acme',
+      repo: 'site',
+      branch: 'main',
+      yaml: 'name: Updated\n',
+      fetchImpl,
+    });
+    expect(updated.updated).toBe(true);
+    expect(puts[1].body.sha).toBe('old-sha');
+  });
+
+  test('dispatchGithubWorkflow posts ref to workflow dispatches', async () => {
+    let called: { url: string; body: unknown } | null = null;
+    const fetchImpl: FetchLike = async (url, init) => {
+      called = { url: String(url), body: JSON.parse(String(init?.body)) };
+      return new Response(null, { status: 204 });
+    };
+    const result = await dispatchGithubWorkflow({
+      accessToken: 'tok',
+      owner: 'acme',
+      repo: 'site',
+      branch: 'main',
+      fetchImpl,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.ref).toBe('main');
+    expect(called!.url).toContain('/repos/acme/site/actions/workflows/shipdrop.yml/dispatches');
+    expect(called!.body).toEqual({ ref: 'main' });
+  });
+
+  test('listGithubWorkflowRuns and getGithubRunLogs return structured summaries with zip logs', async () => {
+    const zip = zipSync({ 'deploy/1_Build.txt': strToU8('build ok\nline 2') });
+    const fetchImpl: FetchLike = async (url) => {
+      const u = String(url);
+      if (u.endsWith('/runs?per_page=20') || u.includes('/runs?')) {
+        return jsonResponse({
+          workflow_runs: [
+            {
+              id: 55,
+              run_number: 7,
+              status: 'completed',
+              conclusion: 'success',
+              event: 'push',
+              head_branch: 'main',
+              head_sha: 'abcdef1234',
+              created_at: '2026-01-01T00:00:00Z',
+              updated_at: '2026-01-01T00:05:00Z',
+              html_url: 'https://github.com/acme/site/actions/runs/55',
+              display_title: 'ShipDrop Deploy',
+            },
+          ],
+        });
+      }
+      if (u.endsWith('/actions/runs/55')) {
+        return jsonResponse({
+          status: 'completed',
+          conclusion: 'success',
+          html_url: 'https://github.com/acme/site/actions/runs/55',
+          name: 'ShipDrop Deploy',
+          head_sha: 'abcdef1234',
+        });
+      }
+      if (u.endsWith('/actions/runs/55/jobs')) {
+        return jsonResponse({
+          jobs: [
+            {
+              id: 9,
+              name: 'deploy',
+              status: 'completed',
+              conclusion: 'success',
+              started_at: '2026-01-01T00:00:10Z',
+              completed_at: '2026-01-01T00:04:00Z',
+              html_url: 'https://github.com/acme/site/actions/runs/55/job/9',
+              steps: [
+                { number: 1, name: 'Checkout', status: 'completed', conclusion: 'success', started_at: '2026-01-01T00:00:11Z', completed_at: '2026-01-01T00:00:12Z' },
+                { number: 2, name: 'Build', status: 'completed', conclusion: 'success' },
+              ],
+            },
+          ],
+        });
+      }
+      if (u.endsWith('/actions/runs/55/logs')) {
+        return new Response(zip, { status: 200, headers: { 'content-type': 'application/zip' } });
+      }
+      return jsonResponse({ message: 'not found' }, 404);
+    };
+
+    const runs = await listGithubWorkflowRuns('tok', 'acme', 'site', fetchImpl);
+    expect(runs).toHaveLength(1);
+    expect(runs[0].id).toBe(55);
+    expect(runs[0].runNumber).toBe(7);
+    expect(runs[0].conclusion).toBe('success');
+
+    const logs = await getGithubRunLogs({ accessToken: 'tok', owner: 'acme', repo: 'site', runId: 55, fetchImpl });
+    expect(logs.runId).toBe('55');
+    expect(logs.status).toBe('completed');
+    expect(logs.conclusion).toBe('success');
+    expect(logs.jobs).toHaveLength(1);
+    expect(logs.jobs[0].steps).toHaveLength(2);
+    expect(logs.jobs[0].steps[1].name).toBe('Build');
+    expect(logs.logs).toHaveLength(1);
+    expect(logs.logs[0].name).toBe('deploy/1_Build.txt');
+    expect(logs.logs[0].text).toContain('build ok');
+  });
+});
+
+describe('GitHub API endpoints', () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test('status returns configured false and connected false without env vars', async () => {
+    const app = createApp();
+    const res = await app.request('/api/github/status', undefined, makeEnv({ GITHUB_CLIENT_ID: undefined, GITHUB_CLIENT_SECRET: undefined }));
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as { ok: boolean; configured: boolean; connected: boolean; user?: unknown };
+    expect(data.ok).toBe(true);
+    expect(data.configured).toBe(false);
+    expect(data.connected).toBe(false);
+    expect(data.user).toBeUndefined();
+  });
+
+  test('login returns 503 when unconfigured, and redirects with state cookie when configured', async () => {
+    const app = createApp();
+    const unconfigured = await app.request('/api/github/login', undefined, makeEnv({ GITHUB_CLIENT_ID: undefined, GITHUB_CLIENT_SECRET: undefined }));
+    expect(unconfigured.status).toBe(503);
+
+    const env = makeEnv({ GITHUB_CLIENT_ID: 'client-id', GITHUB_CLIENT_SECRET: 'client-secret' });
+    const res = await app.request('http://localhost:3000/api/github/login', undefined, env);
+    expect(res.status).toBe(302);
+    const location = res.headers.get('location') || '';
+    expect(location).toStartWith('https://github.com/login/oauth/authorize?');
+    expect(location).toContain('client_id=client-id');
+    expect(location).toContain('redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fapi%2Fgithub%2Fcallback');
+    expect(location).toContain('scope=repo,workflow');
+    const stateParam = new URL(location).searchParams.get('state');
+    expect(stateParam).toBeTruthy();
+    const cookies = setCookiesFrom(res);
+    expect(cookies.some((c) => c.startsWith(`shipdrop_gh_state=${stateParam}`) && c.includes('HttpOnly'))).toBe(true);
+  });
+
+  test('callback rejects state mismatch and completes the exchange with matching state', async () => {
+    const app = createApp();
+    const env = makeEnv({ GITHUB_CLIENT_ID: 'client-id', GITHUB_CLIENT_SECRET: 'client-secret' });
+
+    const bad = await app.request('http://localhost:3000/api/github/callback?code=abc&state=expected', {
+      headers: { cookie: 'shipdrop_gh_state=other' },
+    }, env);
+    expect(bad.status).toBe(400);
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === 'https://github.com/login/oauth/access_token') {
+        return jsonResponse({ access_token: 'gho_token' });
+      }
+      if (url === 'https://api.github.com/user') {
+        return jsonResponse({ login: 'octocat', name: 'Octo', avatar_url: 'https://a/b.png' });
+      }
+      return jsonResponse({ message: 'not found' }, 404);
+    }) as typeof fetch;
+
+    const ok = await app.request('http://localhost:3000/api/github/callback?code=abc&state=goodstate', {
+      headers: { cookie: 'shipdrop_gh_state=goodstate' },
+    }, env);
+    expect(ok.status).toBe(302);
+    expect(ok.headers.get('location')).toBe('/?github=connected');
+    const cookies = setCookiesFrom(ok);
+    const sessionCookie = cookies.find((c) => c.startsWith('shipdrop_gh_session='));
+    expect(sessionCookie).toBeTruthy();
+    expect(sessionCookie).toContain('HttpOnly');
+    expect(sessionCookie).toContain('SameSite=Lax');
+    expect(cookies.some((c) => c.startsWith('shipdrop_gh_state=') && c.includes('Max-Age=0'))).toBe(true);
+
+    const tokenValue = sessionCookie!.split(';')[0].split('=').slice(1).join('=');
+    const statusRes = await app.request('/api/github/status', {
+      headers: { cookie: `shipdrop_gh_session=${tokenValue}` },
+    }, env);
+    const statusData = (await statusRes.json()) as { configured: boolean; connected: boolean; user: { login: string } };
+    expect(statusData.configured).toBe(true);
+    expect(statusData.connected).toBe(true);
+    expect(statusData.user.login).toBe('octocat');
+  });
+
+  test('workflow preview works without GitHub OAuth configured', async () => {
+    const app = createApp();
+    const res = await app.request(
+      '/api/github/workflow/preview',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          slug: 'demo-site',
+          branch: 'main',
+          installCommand: 'npm install',
+          buildCommand: 'npm run build',
+          outputDir: 'dist',
+          enablePreviews: true,
+        }),
+      },
+      makeEnv({ GITHUB_CLIENT_ID: undefined, GITHUB_CLIENT_SECRET: undefined })
+    );
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as { path: string; yaml: string; requiredSecrets: Array<{ name: string }> };
+    expect(data.path).toBe('.github/workflows/shipdrop.yml');
+    expect(data.yaml).toContain('sites/demo-site/versions/');
+    expect(data.requiredSecrets).toHaveLength(5);
+  });
+
+  test('repo endpoints require a connected GitHub session', async () => {
+    const app = createApp();
+    for (const path of [
+      '/api/github/repos',
+      '/api/github/repos/acme/site/detect',
+      '/api/github/repos/acme/site/runs',
+      '/api/github/repos/acme/site/runs/1/logs',
+    ]) {
+      const res = await app.request(path, undefined, makeEnv());
+      expect(res.status).toBe(401);
+    }
+    const dispatch = await app.request(
+      '/api/github/repos/acme/site/dispatch',
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
+      makeEnv()
+    );
+    expect(dispatch.status).toBe(401);
+  });
+
+  test('repo endpoints use the encrypted session cookie and injected global fetch', async () => {
+    const app = createApp();
+    const env = makeEnv({ GITHUB_CLIENT_ID: 'cid', GITHUB_CLIENT_SECRET: 'csecret' });
+    const token = await sealGithubSession(SECRET, {
+      accessToken: 'gho_test',
+      user: { login: 'octocat', name: 'Octo', avatarUrl: '' },
+    });
+    const cookie = `shipdrop_gh_session=${token}`;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/user/repos')) {
+        return jsonResponse([
+          {
+            full_name: 'acme/site',
+            owner: { login: 'acme' },
+            name: 'site',
+            default_branch: 'main',
+            private: false,
+            updated_at: '',
+            html_url: 'https://github.com/acme/site',
+          },
+        ]);
+      }
+      if (url.includes('/contents/package.json')) {
+        const encoded = Buffer.from(JSON.stringify({ dependencies: { astro: '4' } })).toString('base64');
+        return jsonResponse({ content: encoded, encoding: 'base64' });
+      }
+      if (init?.method === 'PUT' && url.includes('/contents/.github/workflows/shipdrop.yml')) {
+        return jsonResponse({ content: { sha: 'sha123' } }, 201);
+      }
+      if (url.includes('/actions/workflows/shipdrop.yml/runs')) {
+        return jsonResponse({ workflow_runs: [{ id: 1, run_number: 1, status: 'completed', conclusion: 'success', event: 'push', head_branch: 'main', head_sha: 'abc', created_at: '', updated_at: '', html_url: '', display_title: 'Deploy' }] });
+      }
+      if (url.includes('/actions/workflows/shipdrop.yml/dispatches')) {
+        return new Response(null, { status: 204 });
+      }
+      if (url.includes('/contents')) return jsonResponse([{ name: 'package.json' }]);
+      if (url.includes('/contents/.github/workflows/shipdrop.yml')) {
+        return jsonResponse({ message: 'Not Found' }, 404);
+      }
+      return jsonResponse({ message: 'not found' }, 404);
+    }) as typeof fetch;
+
+    const repos = await app.request('/api/github/repos', { headers: { cookie } }, env);
+    expect(repos.status).toBe(200);
+    const repoData = (await repos.json()) as Array<{ fullName: string }>;
+    expect(repoData[0].fullName).toBe('acme/site');
+
+    const detect = await app.request('/api/github/repos/acme/site/detect', { headers: { cookie } }, env);
+    expect(detect.status).toBe(200);
+    expect(((await detect.json()) as { framework: string }).framework).toBe('astro');
+
+    const commit = await app.request(
+      '/api/github/repos/acme/site/workflow',
+      {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ branch: 'main', slug: 'demo' }),
+      },
+      env
+    );
+    expect(commit.status).toBe(200);
+    expect(((await commit.json()) as { sha: string }).sha).toBe('sha123');
+
+    const dispatch = await app.request(
+      '/api/github/repos/acme/site/dispatch',
+      {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ branch: 'main' }),
+      },
+      env
+    );
+    expect(dispatch.status).toBe(200);
+
+    const runs = await app.request('/api/github/repos/acme/site/runs', { headers: { cookie } }, env);
+    expect(runs.status).toBe(200);
+    expect(((await runs.json()) as Array<{ id: number }>)[0].id).toBe(1);
+  });
+
+  test('logout clears the GitHub session cookie', async () => {
+    const app = createApp();
+    const res = await app.request('/api/github/logout', { method: 'POST' }, makeEnv());
+    expect(res.status).toBe(200);
+    const cookies = setCookiesFrom(res);
+    expect(cookies.some((c) => c.startsWith('shipdrop_gh_session=') && c.includes('Max-Age=0'))).toBe(true);
+  });
+});

@@ -11,6 +11,9 @@ export interface RuntimeEnv {
   BETTER_AUTH_URL?: string;
   SHIPDROP_PUBLIC_BASE_URL?: string;
   SHIPDROP_SITE_ROUTING_MODE?: string;
+  GITHUB_CLIENT_ID?: string;
+  GITHUB_CLIENT_SECRET?: string;
+  GITHUB_OAUTH_SECRET?: string;
 }
 
 export const DEFAULT_RESEND_FROM_EMAIL = 'ShipDrop <shipdrop@cliniqx.ai>';
@@ -28,6 +31,9 @@ const ENV_KEYS = [
   'BETTER_AUTH_URL',
   'SHIPDROP_PUBLIC_BASE_URL',
   'SHIPDROP_SITE_ROUTING_MODE',
+  'GITHUB_CLIENT_ID',
+  'GITHUB_CLIENT_SECRET',
+  'GITHUB_OAUTH_SECRET',
 ] as const;
 
 type EnvKey = (typeof ENV_KEYS)[number];

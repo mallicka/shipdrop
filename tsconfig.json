@@ -4,6 +4,7 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "lib": ["ESNext"],
+    "jsx": "react-jsx",
     "types": ["bun"],
     "strict": true,
     "noEmit": true,
@@ -15,9 +16,10 @@
   },
   "include": [
     "src/**/*.ts",
+    "src/**/*.tsx",
     "api/**/*.ts",
     "test/**/*.ts",
     ".cloudflare/types"
   ],
-  "exclude": ["node_modules", "infra"]
+  "exclude": ["node_modules", "infra", "src/client"]
 }
