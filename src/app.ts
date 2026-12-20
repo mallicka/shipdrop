@@ -302,9 +302,9 @@ function githubErrorResponse(error: unknown): Response {
   return jsonError(message, status);
 }
 
-async function readUploadedFiles(
-  form: FormData
-): Promise<{ ok: true; files: InputFile[] } | { ok: false; error: string }> {
+interface FormDataLike { get(name: string): unknown; getAll(name: string): unknown[]; }
+
+async function readUploadedFiles(form: FormDataLike): Promise<{ ok: true; files: InputFile[] } | { ok: false; error: string }> {
   const uploaded = form
     .getAll('files')
     .filter(isFileLike) as unknown as UploadedFileLike[];
