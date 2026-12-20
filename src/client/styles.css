@@ -196,6 +196,35 @@ textarea { resize: vertical; min-height: 84px; font-family: ui-monospace, SFMono
 }
 .modal.narrow { max-width: 620px; }
 .modal-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 14px; }
+.save-modal { max-width: 600px; }
+.save-modal-body { font-size: 13px; line-height: 1.65; color: #cbd5e1; }
+.save-modal-snippet {
+  margin: 12px 0 0; padding: 11px 12px; border-radius: 10px;
+  border: 1px solid rgba(34, 211, 238, 0.3); background: #070d14;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; color: #a5f3fc; white-space: pre-wrap; word-break: break-word;
+}
+.save-modal-progress {
+  margin-top: 12px; display: flex; flex-direction: column; gap: 6px;
+  padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: #0a1119;
+}
+.save-step { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.save-step-dot {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; border-radius: 999px; font-size: 10px; font-weight: 700;
+  border: 1px solid var(--border-strong); background: #0e1825; flex: none;
+}
+.save-step.active { color: var(--cyan); }
+.save-step.active .save-step-dot { border-color: rgba(34, 211, 238, 0.5); color: var(--cyan); }
+.save-step.done { color: #6ee7b7; }
+.save-step.done .save-step-dot { border-color: rgba(52, 211, 153, 0.5); color: #6ee7b7; }
+.save-step.warn { color: #fcd34d; }
+.save-step.warn .save-step-dot { border-color: rgba(251, 191, 36, 0.5); color: #fcd34d; }
+.save-step.error { color: #fca5a5; }
+.save-step.error .save-step-dot { border-color: rgba(248, 113, 113, 0.5); color: #fca5a5; }
+.save-modal-actions {
+  margin-top: 16px; display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end;
+}
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 16px; flex-wrap: wrap; }
 .tab {
   background: transparent; border: none; color: var(--muted); padding: 9px 12px;

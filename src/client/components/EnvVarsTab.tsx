@@ -49,6 +49,40 @@ interface ManualWorkflowState {
   reason?: string;
 }
 
+type SyncStep = 'sync' | 'workflow' | 'dispatch';
+type SyncStepState = 'idle' | 'active' | 'done' | 'warn' | 'error';
+
+interface SyncFlowOutcome {
+  syncNeedsManual: boolean;
+  manualSync: ManualSyncState | null;
+  manualWorkflow: ManualWorkflowState | null;
+  secretsResult: SecretsResult | null;
+  workflowUpdated: boolean;
+  workflowPath: string;
+  workflowBranch: string;
+  syncedCount: number;
+  dispatched: boolean;
+  dispatchWarning?: string;
+}
+
+interface SavePopupState {
+  mode: 'redeploy' | 'live';
+  envVars: Record<string, string>;
+  githubLinked: boolean;
+  githubConnected: boolean;
+  snippetKey: string;
+  snippetCopied: boolean;
+  running: boolean;
+  syncNeedsManual: boolean;
+  manualSync: ManualSyncState | null;
+  manualWorkflow: ManualWorkflowState | null;
+  secretsResult: SecretsResult | null;
+  progress: Record<SyncStep, SyncStepState>;
+  outcome: SyncFlowOutcome | null;
+  error: string;
+  dispatchWarning: string;
+}
+
 async function copyToClipboard(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
@@ -127,6 +161,10 @@ export function EnvVarsTab({
   toast,
 }: EnvVarsTabProps) {
   const nextRowId = useRef(1);
+  const saveButtonRef = useRef<HTMLButtonElement | null>(null);
+  const popupPrimaryRef = useRef<HTMLButtonElement | null>(null);
+  const popupWasOpen = useRef(false);
+  const [savePopup, setSavePopup] = useState<SavePopupState | null>(null);
   const [rows, setRows] = useState<EnvRow[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -195,8 +233,37 @@ export function EnvVarsTab({
     setSecretsResult(null);
     setGithubMsg('', '');
     setMsg('', '');
+    setSavePopup(null);
     void loadEnv();
   }, [loadEnv]);
+
+  const popupOpen = savePopup !== null;
+
+  useEffect(() => {
+    if (popupOpen && !popupWasOpen.current) {
+      popupWasOpen.current = true;
+      requestAnimationFrame(() => popupPrimaryRef.current?.focus());
+    } else if (!popupOpen && popupWasOpen.current) {
+      popupWasOpen.current = false;
+      saveButtonRef.current?.focus();
+    }
+  }, [popupOpen]);
+
+  const closeSavePopup = useCallback(() => {
+    setSavePopup(null);
+  }, []);
+
+  useEffect(() => {
+    if (!popupOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeSavePopup();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [popupOpen, closeSavePopup]);
 
   function collectEnvVars(): { envVars: Record<string, string>; error: string } {
     const envVars: Record<string, string> = {};
@@ -285,6 +352,7 @@ export function EnvVarsTab({
       onCountChange?.(keys.length);
       setMsg(`Saved ${keys.length} environment variable(s).`, 'ok');
       toast('Environment variables saved');
+      await openSavePopup(saved);
       return saved;
     } catch (err) {
       setMsg(err instanceof Error ? err.message : String(err), 'err');
@@ -305,6 +373,190 @@ export function EnvVarsTab({
     else toast('Could not copy to clipboard');
   }
 
+  async function openSavePopup(saved: Record<string, string>) {
+    const linked = Boolean(github?.owner && github?.repo);
+    let connected = false;
+    try {
+      const res = await fetch('/api/github/status', {
+        headers: { accept: 'application/json' },
+      });
+      const data = (await res.json().catch(() => ({}))) as { connected?: boolean };
+      connected = res.ok && Boolean(data.connected);
+    } catch {
+      connected = false;
+    }
+    const keys = Object.keys(saved).sort();
+    const snippetKey = keys.find((key) => key.startsWith('VITE_')) || keys[0] || 'KEY';
+    setSavePopup({
+      mode: linked && connected ? 'redeploy' : 'live',
+      envVars: saved,
+      githubLinked: linked,
+      githubConnected: connected,
+      snippetKey,
+      snippetCopied: false,
+      running: false,
+      syncNeedsManual: false,
+      manualSync: null,
+      manualWorkflow: null,
+      secretsResult: null,
+      progress: { sync: 'idle', workflow: 'idle', dispatch: 'idle' },
+      outcome: null,
+      error: '',
+      dispatchWarning: '',
+    });
+  }
+
+  async function runGithubSyncFlow(
+    envVars: Record<string, string>,
+    options: {
+      dispatch?: boolean;
+      onProgress?: (step: SyncStep, state: SyncStepState) => void;
+    } = {}
+  ): Promise<SyncFlowOutcome> {
+    if (!github?.owner || !github?.repo) {
+      throw new Error('This site is not linked to a GitHub repository.');
+    }
+    const owner = github.owner;
+    const repo = github.repo;
+    const outcome: SyncFlowOutcome = {
+      syncNeedsManual: false,
+      manualSync: null,
+      manualWorkflow: null,
+      secretsResult: null,
+      workflowUpdated: false,
+      workflowPath: '.github/workflows/shipdrop.yml',
+      workflowBranch: github.branch || meta.branch || 'main',
+      syncedCount: 0,
+      dispatched: false,
+    };
+
+    options.onProgress?.('sync', 'active');
+    const syncRes = await fetch(
+      `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/sync-env`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ config, slug, envVars }),
+      }
+    );
+    const syncData = (await syncRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      synced?: string[];
+      created?: string[];
+      updated?: string[];
+      needsManualSync?: boolean;
+      reason?: string;
+      githubVariablesUrl?: string;
+      dotenvText?: string;
+      error?: string;
+    };
+    if (!syncRes.ok && syncRes.status !== 200) {
+      throw new Error(syncData.error || `Sync failed (HTTP ${syncRes.status})`);
+    }
+    if (syncData.needsManualSync) {
+      const url =
+        syncData.githubVariablesUrl ||
+        `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/settings/variables/actions`;
+      outcome.syncNeedsManual = true;
+      outcome.manualSync = {
+        reason: syncData.reason || 'GitHub requires manual confirmation for Actions variables.',
+        githubVariablesUrl: url,
+        dotenvText: syncData.dotenvText || buildDotenv(envVars),
+      };
+      options.onProgress?.('sync', 'warn');
+    } else if (syncData.error) {
+      throw new Error(syncData.error);
+    } else {
+      const synced = Array.isArray(syncData.synced) ? syncData.synced : Object.keys(envVars);
+      outcome.syncedCount = synced.length;
+      options.onProgress?.('sync', 'done');
+    }
+
+    options.onProgress?.('workflow', 'active');
+    const branch = github.branch || meta.branch || 'main';
+    const workflowRes = await fetch(
+      `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/workflow`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          slug,
+          branch,
+          installCommand: github.installCommand ?? meta.installCommand ?? '',
+          buildCommand: github.buildCommand ?? meta.buildCommand ?? '',
+          outputDir: github.outputDir ?? meta.outputDir ?? '.',
+          enablePreviews: github.enablePreviews ?? meta.enablePreviews ?? true,
+          shipdropUrl: window.location.origin,
+          config,
+        }),
+      }
+    );
+    const workflowData = (await workflowRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      path?: string;
+      updated?: boolean;
+      branch?: string;
+      error?: string;
+      needsManualWorkflow?: boolean;
+      workflowPath?: string;
+      workflowYaml?: string;
+      oneClickAddUrl?: string;
+      secretsResult?: SecretsResult;
+    };
+    outcome.secretsResult = workflowData.secretsResult ?? null;
+    if (!workflowRes.ok || workflowData.ok === false) {
+      const reason = workflowData.error || `Request failed (HTTP ${workflowRes.status})`;
+      if (
+        workflowData.needsManualWorkflow ||
+        /resource not accessible by integration/i.test(reason)
+      ) {
+        outcome.manualWorkflow = {
+          owner,
+          repo,
+          branch: workflowData.branch || branch,
+          workflowYaml: workflowData.workflowYaml || '',
+          oneClickAddUrl: workflowData.oneClickAddUrl,
+          reason,
+        };
+        options.onProgress?.('workflow', 'warn');
+        return outcome;
+      }
+      throw new Error(reason);
+    }
+    outcome.workflowUpdated = true;
+    outcome.workflowPath = workflowData.path || '.github/workflows/shipdrop.yml';
+    outcome.workflowBranch = workflowData.branch || branch;
+    options.onProgress?.('workflow', 'done');
+
+    if (options.dispatch) {
+      options.onProgress?.('dispatch', 'active');
+      try {
+        const dispatchRes = await fetch(
+          `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/dispatch`,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ branch: outcome.workflowBranch }),
+          }
+        );
+        const dispatchData = (await dispatchRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          ref?: string;
+          error?: string;
+        };
+        if (!dispatchRes.ok) {
+          throw new Error(dispatchData.error || `Dispatch failed (HTTP ${dispatchRes.status})`);
+        }
+        outcome.dispatched = true;
+        options.onProgress?.('dispatch', 'done');
+      } catch (err) {
+        outcome.dispatchWarning = err instanceof Error ? err.message : String(err);
+        options.onProgress?.('dispatch', 'error');
+      }
+    }
+    return outcome;
+  }
+
   async function syncGithub() {
     if (!github?.owner || !github?.repo) return;
     const { envVars, error } = collectEnvVars();
@@ -318,104 +570,24 @@ export function EnvVarsTab({
     setManualWorkflow(null);
     setSecretsResult(null);
     try {
-      const syncRes = await fetch(
-        `/api/github/repos/${encodeURIComponent(github.owner)}/${encodeURIComponent(github.repo)}/sync-env`,
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ config, slug, envVars }),
-        }
-      );
-      const syncData = (await syncRes.json().catch(() => ({}))) as {
-        ok?: boolean;
-        synced?: string[];
-        created?: string[];
-        updated?: string[];
-        needsManualSync?: boolean;
-        reason?: string;
-        githubVariablesUrl?: string;
-        dotenvText?: string;
-        error?: string;
-      };
-      if (!syncRes.ok && syncRes.status !== 200) {
-        throw new Error(syncData.error || `Sync failed (HTTP ${syncRes.status})`);
-      }
-      if (syncData.needsManualSync) {
-        const url =
-          syncData.githubVariablesUrl ||
-          `https://github.com/${encodeURIComponent(github.owner)}/${encodeURIComponent(github.repo)}/settings/variables/actions`;
-        setManualSync({
-          reason: syncData.reason || 'GitHub requires manual confirmation for Actions variables.',
-          githubVariablesUrl: url,
-          dotenvText: syncData.dotenvText || buildDotenv(envVars),
-        });
+      const outcome = await runGithubSyncFlow(envVars);
+      setManualSync(outcome.manualSync);
+      setManualWorkflow(outcome.manualWorkflow);
+      setSecretsResult(outcome.secretsResult);
+      if (outcome.manualWorkflow) {
         setGithubMsg(
-          'GitHub requires manual sync for Actions variables. Use the prompt below.',
+          'GitHub requires manual confirmation to add the workflow file. Use the card below.',
           'info'
         );
-      } else if (syncData.error) {
-        throw new Error(syncData.error);
-      } else {
-        const synced = Array.isArray(syncData.synced) ? syncData.synced : Object.keys(envVars);
-        setGithubMsg(`Synced ${synced.length} variable(s) to GitHub Actions.`, 'ok');
-      }
-
-      const branch = github.branch || meta.branch || 'main';
-      const workflowRes = await fetch(
-        `/api/github/repos/${encodeURIComponent(github.owner)}/${encodeURIComponent(github.repo)}/workflow`,
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            slug,
-            branch,
-            installCommand: github.installCommand ?? meta.installCommand ?? '',
-            buildCommand: github.buildCommand ?? meta.buildCommand ?? '',
-            outputDir: github.outputDir ?? meta.outputDir ?? '.',
-            enablePreviews: github.enablePreviews ?? meta.enablePreviews ?? true,
-            shipdropUrl: window.location.origin,
-            config,
-          }),
-        }
-      );
-      const workflowData = (await workflowRes.json().catch(() => ({}))) as {
-        ok?: boolean;
-        path?: string;
-        updated?: boolean;
-        branch?: string;
-        error?: string;
-        needsManualWorkflow?: boolean;
-        workflowPath?: string;
-        workflowYaml?: string;
-        oneClickAddUrl?: string;
-        secretsResult?: SecretsResult;
-      };
-      setSecretsResult(workflowData.secretsResult ?? null);
-      if (!workflowRes.ok || workflowData.ok === false) {
-        const reason = workflowData.error || `Request failed (HTTP ${workflowRes.status})`;
-        if (
-          workflowData.needsManualWorkflow ||
-          /resource not accessible by integration/i.test(reason)
-        ) {
-          setManualWorkflow({
-            owner: github.owner,
-            repo: github.repo,
-            branch: workflowData.branch || branch,
-            workflowYaml: workflowData.workflowYaml || '',
-            oneClickAddUrl: workflowData.oneClickAddUrl,
-            reason,
-          });
-          setGithubMsg(
-            'GitHub requires manual confirmation to add the workflow file. Use the card below.',
-            'info'
-          );
-        } else {
-          throw new Error(reason);
-        }
+      } else if (outcome.syncNeedsManual) {
+        setGithubMsg(
+          `Variables need manual sync. Updated ${outcome.workflowPath} on ${outcome.workflowBranch}.`,
+          'info'
+        );
       } else {
         setGithubMsg(
-          `${syncData.needsManualSync ? 'Variables need manual sync. ' : ''}Updated ${workflowData.path || '.github/workflows/shipdrop.yml'} on ${workflowData.branch || branch}.`,
-          syncData.needsManualSync ? 'info' : 'ok'
+          `Synced ${outcome.syncedCount} variable(s) to GitHub Actions. Updated ${outcome.workflowPath} on ${outcome.workflowBranch}.`,
+          'ok'
         );
         toast('GitHub workflow updated');
       }
@@ -424,6 +596,73 @@ export function EnvVarsTab({
     } finally {
       setSyncing(false);
     }
+  }
+
+  async function runRedeploy() {
+    if (!savePopup) return;
+    const envVars = savePopup.envVars;
+    setSavePopup((prev) =>
+      prev
+        ? {
+            ...prev,
+            running: true,
+            error: '',
+            dispatchWarning: '',
+            outcome: null,
+            syncNeedsManual: false,
+            manualSync: null,
+            manualWorkflow: null,
+            secretsResult: null,
+            progress: { sync: 'idle', workflow: 'idle', dispatch: 'idle' },
+          }
+        : prev
+    );
+    try {
+      const outcome = await runGithubSyncFlow(envVars, {
+        dispatch: true,
+        onProgress: (step, state) => {
+          setSavePopup((prev) =>
+            prev ? { ...prev, progress: { ...prev.progress, [step]: state } } : prev
+          );
+        },
+      });
+      setSavePopup((prev) =>
+        prev
+          ? {
+              ...prev,
+              running: false,
+              outcome,
+              syncNeedsManual: outcome.syncNeedsManual,
+              manualSync: outcome.manualSync,
+              manualWorkflow: outcome.manualWorkflow,
+              secretsResult: outcome.secretsResult,
+              dispatchWarning: outcome.dispatchWarning || '',
+            }
+          : prev
+      );
+      if (outcome.dispatched) toast('Workflow dispatched');
+    } catch (err) {
+      setSavePopup((prev) =>
+        prev
+          ? { ...prev, running: false, error: err instanceof Error ? err.message : String(err) }
+          : prev
+      );
+    }
+  }
+
+  async function copySnippet() {
+    if (!savePopup) return;
+    const snippet = `const val = window.__SHIPDROP_ENV__?.${savePopup.snippetKey} || import.meta.env.${savePopup.snippetKey};`;
+    const ok = await copyToClipboard(snippet);
+    if (!ok) {
+      toast('Could not copy to clipboard');
+      return;
+    }
+    setSavePopup((prev) => (prev ? { ...prev, snippetCopied: true } : prev));
+    toast('Snippet copied');
+    window.setTimeout(() => {
+      setSavePopup((prev) => (prev ? { ...prev, snippetCopied: false } : prev));
+    }, 2000);
   }
 
   const githubLinked = Boolean(github?.owner && github?.repo);
@@ -589,6 +828,7 @@ export function EnvVarsTab({
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
+          ref={saveButtonRef}
           onClick={() => void saveEnvVars()}
           disabled={saving || !config}
           className="rounded-lg bg-emerald-400 px-3.5 py-2 text-xs font-semibold text-emerald-950 shadow-lg shadow-emerald-500/20 transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50"
@@ -716,6 +956,235 @@ export function EnvVarsTab({
               reason={manualWorkflow.reason}
             />
           ) : null}
+        </div>
+      ) : null}
+
+      {savePopup ? (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeSavePopup();
+          }}
+        >
+          <div
+            className="modal narrow save-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="env-save-popup-title"
+          >
+            {savePopup.mode === 'redeploy' ? (
+              <>
+                <div className="modal-head">
+                  <h3
+                    id="env-save-popup-title"
+                    className="text-base font-semibold tracking-tight text-cyan-100"
+                  >
+                    Env Vars Saved — Redeploy Now?
+                  </h3>
+                </div>
+                <p className="save-modal-body">
+                  <code className="rounded bg-cyan-400/15 px-1 py-0.5 font-mono text-xs text-cyan-50">
+                    window.__SHIPDROP_ENV__
+                  </code>{' '}
+                  is already live on your live site, all versioned drops, and previews. If your app
+                  reads build-time values like{' '}
+                  <code className="rounded bg-cyan-400/15 px-1 py-0.5 font-mono text-xs text-cyan-50">
+                    import.meta.env.VITE_*
+                  </code>
+                  , redeploy from GitHub to bake the updated values into a fresh build. This also
+                  updates{' '}
+                  <code className="rounded bg-cyan-400/15 px-1 py-0.5 font-mono text-xs text-cyan-50">
+                    .github/workflows/shipdrop.yml
+                  </code>{' '}
+                  to the latest R2-compatible version.
+                </p>
+
+                {savePopup.running || savePopup.outcome ? (
+                  <div className="save-modal-progress" aria-live="polite">
+                    <div className={`save-step ${savePopup.progress.sync}`}>
+                      <span className="save-step-dot" aria-hidden="true">
+                        {savePopup.progress.sync === 'done'
+                          ? '✓'
+                          : savePopup.progress.sync === 'warn'
+                            ? '!'
+                            : savePopup.progress.sync === 'active'
+                              ? '…'
+                              : '1'}
+                      </span>
+                      Sync env vars to GitHub Actions Variables
+                    </div>
+                    <div className={`save-step ${savePopup.progress.workflow}`}>
+                      <span className="save-step-dot" aria-hidden="true">
+                        {savePopup.progress.workflow === 'done'
+                          ? '✓'
+                          : savePopup.progress.workflow === 'warn'
+                            ? '!'
+                            : savePopup.progress.workflow === 'active'
+                              ? '…'
+                              : '2'}
+                      </span>
+                      Update GitHub Actions workflow
+                    </div>
+                    <div className={`save-step ${savePopup.progress.dispatch}`}>
+                      <span className="save-step-dot" aria-hidden="true">
+                        {savePopup.progress.dispatch === 'done'
+                          ? '✓'
+                          : savePopup.progress.dispatch === 'error'
+                            ? '!'
+                            : savePopup.progress.dispatch === 'active'
+                              ? '…'
+                              : '3'}
+                      </span>
+                      Trigger deploy workflow
+                    </div>
+                  </div>
+                ) : null}
+
+                {savePopup.manualSync ? (
+                  <div className="mt-3 rounded-xl border border-amber-400/40 bg-amber-400/10 p-3 text-amber-50">
+                    <p className="text-xs leading-relaxed">
+                      GitHub blocked automatic variable sync:{' '}
+                      <code className="rounded bg-amber-400/15 px-1 py-0.5">
+                        {savePopup.manualSync.reason}
+                      </code>
+                    </p>
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <a
+                        href={savePopup.manualSync.githubVariablesUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-amber-950 transition hover:bg-amber-300"
+                      >
+                        Open GitHub Actions Variables ↗
+                      </a>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const ok = await copyToClipboard(savePopup.manualSync?.dotenvText || '');
+                          toast(ok ? '.env copied' : 'Could not copy to clipboard');
+                        }}
+                        className="inline-flex items-center rounded-lg border border-amber-300/40 bg-amber-300/10 px-3 py-1.5 text-xs font-semibold text-amber-100 transition hover:bg-amber-300/20"
+                      >
+                        Copy .env
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {savePopup.manualWorkflow ? (
+                  <div className="mt-3">
+                    <p className="save-modal-body text-amber-100">
+                      The workflow file was not updated automatically, so the deploy was not
+                      dispatched. Add the workflow first, then redeploy.
+                    </p>
+                    <WorkflowFallbackCard
+                      owner={savePopup.manualWorkflow.owner}
+                      repo={savePopup.manualWorkflow.repo}
+                      branch={savePopup.manualWorkflow.branch}
+                      workflowYaml={savePopup.manualWorkflow.workflowYaml}
+                      oneClickAddUrl={savePopup.manualWorkflow.oneClickAddUrl}
+                      reason={savePopup.manualWorkflow.reason}
+                    />
+                  </div>
+                ) : null}
+
+                {savePopup.outcome && !savePopup.manualWorkflow ? (
+                  <div className="mt-3 rounded-xl border border-emerald-400/40 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-100">
+                    {savePopup.outcome.dispatched ? (
+                      <div className="font-semibold">
+                        Variables synced, workflow updated, and deploy started.
+                      </div>
+                    ) : (
+                      <div className="font-semibold">
+                        Variables synced and workflow updated.
+                        {savePopup.dispatchWarning
+                          ? ` Deploy did not start: ${savePopup.dispatchWarning}`
+                          : ''}
+                      </div>
+                    )}
+                    <a
+                      href={`https://github.com/${encodeURIComponent(github?.owner ?? '')}/${encodeURIComponent(github?.repo ?? '')}/actions/workflows/shipdrop.yml`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-2 inline-flex items-center rounded-lg bg-emerald-400 px-3 py-1.5 font-semibold text-emerald-950 transition hover:bg-emerald-300"
+                    >
+                      View GitHub Actions runs ↗
+                    </a>
+                  </div>
+                ) : null}
+
+                {savePopup.error ? (
+                  <div role="alert" className="mt-3 rounded-xl border border-rose-400/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                    {savePopup.error}
+                  </div>
+                ) : null}
+
+                <div className="save-modal-actions">
+                  <button
+                    type="button"
+                    onClick={closeSavePopup}
+                    className="rounded-lg border border-slate-600 bg-slate-800/70 px-3.5 py-2 text-xs font-semibold text-slate-100 transition hover:bg-slate-700/70"
+                  >
+                    {savePopup.outcome ? 'Done' : 'Skip for Now'}
+                  </button>
+                  <button
+                    type="button"
+                    ref={popupPrimaryRef}
+                    onClick={() => void runRedeploy()}
+                    disabled={savePopup.running}
+                    className="rounded-lg bg-cyan-400 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:bg-cyan-300 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {savePopup.running ? 'Redeploying…' : 'Sync & Redeploy Now'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="modal-head">
+                  <h3
+                    id="env-save-popup-title"
+                    className="text-base font-semibold tracking-tight text-cyan-100"
+                  >
+                    Env Vars Saved &amp; Live
+                  </h3>
+                </div>
+                <p className="save-modal-body">
+                  <code className="rounded bg-cyan-400/15 px-1 py-0.5 font-mono text-xs text-cyan-50">
+                    window.__SHIPDROP_ENV__
+                  </code>{' '}
+                  is live immediately across your live site, every versioned drop, and previews — no
+                  redeploy needed. If your app only reads build-time{' '}
+                  <code className="rounded bg-cyan-400/15 px-1 py-0.5 font-mono text-xs text-cyan-50">
+                    import.meta.env.*
+                  </code>{' '}
+                  values, use the one-line fallback below, or rebuild and upload a new version.
+                  {savePopup.githubLinked && !savePopup.githubConnected
+                    ? ' Connect GitHub to sync and redeploy from here.'
+                    : ''}
+                </p>
+                <pre className="save-modal-snippet">
+                  <code>{`const val = window.__SHIPDROP_ENV__?.${savePopup.snippetKey} || import.meta.env.${savePopup.snippetKey};`}</code>
+                </pre>
+                <div className="save-modal-actions">
+                  <button
+                    type="button"
+                    onClick={closeSavePopup}
+                    className="rounded-lg border border-slate-600 bg-slate-800/70 px-3.5 py-2 text-xs font-semibold text-slate-100 transition hover:bg-slate-700/70"
+                  >
+                    Done
+                  </button>
+                  <button
+                    type="button"
+                    ref={popupPrimaryRef}
+                    onClick={() => void copySnippet()}
+                    className="rounded-lg bg-cyan-400 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:bg-cyan-300"
+                  >
+                    {savePopup.snippetCopied ? 'Copied!' : 'Copy Snippet'}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
         </div>
       ) : null}
     </div>

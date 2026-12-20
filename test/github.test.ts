@@ -158,8 +158,11 @@ describe('generateShipDropWorkflow', () => {
     expect(yaml).toContain('pull_request:');
     expect(yaml).toContain('contents: read');
     expect(yaml).toContain('pull-requests: write');
-    expect(yaml).toContain('actions/checkout@v4');
-    expect(yaml).toContain('actions/setup-node@v4');
+    expect(yaml).toContain('actions/checkout@v7');
+    expect(yaml).toContain('actions/setup-node@v7');
+    expect(yaml).toContain('actions/github-script@v9');
+    expect(yaml).not.toContain('configure-aws-credentials');
+    expect(yaml).not.toMatch(/@v4\b/);
     expect(yaml).toContain('node-version: "22"');
     expect(yaml).not.toContain('oven-sh/setup-bun');
     expect(yaml).toContain('run: "npm install"');
@@ -198,7 +201,70 @@ describe('generateShipDropWorkflow', () => {
     expect(workflow.yaml).toContain('- "release"');
     expect(workflow.yaml).toContain('out');
   });
+
+  test('uses direct AWS env vars with R2-safe checksum settings and conditional endpoint args', () => {
+    const workflow = generateShipDropWorkflow({
+      slug: 'r2-site',
+      branch: 'main',
+      installCommand: 'npm install',
+      buildCommand: 'npm run build',
+      outputDir: 'dist',
+      enablePreviews: true,
+    });
+    const yaml = workflow.yaml;
+    expect(yaml).not.toContain('configure-aws-credentials');
+    expect(yaml).toContain('ENDPOINT_ARGS=()');
+    expect(yaml).toContain('ENDPOINT_ARGS=(--endpoint-url "$SHIPDROP_S3_ENDPOINT")');
+    expect(yaml).toContain('export AWS_DEFAULT_REGION=auto');
+    expect(yaml).toContain('"${ENDPOINT_ARGS[@]}"');
+    expect(yaml).toContain('--exclude "_shipdrop.json"');
+    expect(yaml).toContain('actions/checkout@v7');
+    expect(yaml).toContain('actions/setup-node@v7');
+    expect(yaml).toContain('actions/github-script@v9');
+    expect(yaml).not.toMatch(/@v4\b/);
+
+    const sections = yaml.split('      - name: ');
+    const deploySection = sections.find((s) => s.startsWith('Deploy version and live site'));
+    const previewSection = sections.find((s) => s.startsWith('Deploy preview'));
+    expect(deploySection).toBeTruthy();
+    expect(previewSection).toBeTruthy();
+    for (const section of [deploySection!, previewSection!]) {
+      expect(section).toContain('AWS_ACCESS_KEY_ID: ${{ secrets.SHIPDROP_S3_ACCESS_KEY_ID }}');
+      expect(section).toContain('AWS_SECRET_ACCESS_KEY: ${{ secrets.SHIPDROP_S3_SECRET_ACCESS_KEY }}');
+      expect(section).toContain('AWS_DEFAULT_REGION: ${{ secrets.SHIPDROP_S3_REGION }}');
+      expect(section).toContain('AWS_REQUEST_CHECKSUM_CALCULATION: when_required');
+      expect(section).toContain('AWS_RESPONSE_CHECKSUM_VALIDATION: when_required');
+      expect(section).toContain('SHIPDROP_S3_ENDPOINT: ${{ secrets.SHIPDROP_S3_ENDPOINT }}');
+      expect(section).toContain('SHIPDROP_S3_BUCKET: ${{ secrets.SHIPDROP_S3_BUCKET }}');
+      expect(section).toContain('ENDPOINT_ARGS=()');
+      expect(section).toContain('"${ENDPOINT_ARGS[@]}"');
+      expect(section).not.toMatch(/aws s3 sync[^\n]*--endpoint-url/);
+    }
+
+    const bashCheck = Bun.spawnSync(['bash', '-n'], { stdin: new TextEncoder().encode(extractRunScript(deploySection!)) });
+    expect(bashCheck.exitCode).toBe(0);
+    const previewBashCheck = Bun.spawnSync(['bash', '-n'], { stdin: new TextEncoder().encode(extractRunScript(previewSection!)) });
+    expect(previewBashCheck.exitCode).toBe(0);
+  });
 });
+
+function extractRunScript(section: string): string {
+  const lines = section.split('\n');
+  const start = lines.findIndex((line) => line.trim() === 'run: |');
+  if (start === -1) return '';
+  const scriptLines: string[] = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('          ')) {
+      scriptLines.push(line.slice(10));
+    } else if (line.trim() === '') {
+      scriptLines.push('');
+    } else {
+      break;
+    }
+  }
+  return scriptLines.join('\n') + '\n';
+}
 
 describe('GitHub API helpers with injected fetch', () => {
   test('exchangeGithubCode exchanges a code for a token and surfaces errors', async () => {

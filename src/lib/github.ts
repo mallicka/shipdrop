@@ -418,9 +418,9 @@ export function generateShipDropWorkflow(opts: WorkflowOptions): GeneratedWorkfl
   lines.push('    runs-on: ubuntu-latest');
   lines.push('    steps:');
   lines.push('      - name: Checkout');
-  lines.push('        uses: actions/checkout@v4');
+  lines.push('        uses: actions/checkout@v7');
   lines.push('      - name: Setup Node.js');
-  lines.push('        uses: actions/setup-node@v4');
+  lines.push('        uses: actions/setup-node@v7');
   lines.push('        with:');
   lines.push(`          node-version: ${yamlQuote(nodeVersion)}`);
   if (needsBun) {
@@ -443,31 +443,39 @@ export function generateShipDropWorkflow(opts: WorkflowOptions): GeneratedWorkfl
     }
     lines.push(`        run: ${yamlQuote(buildCommand)}`);
   }
-  lines.push('      - name: Configure AWS credentials');
-  lines.push('        uses: aws-actions/configure-aws-credentials@v4');
-  lines.push('        with:');
-  lines.push('          aws-access-key-id: ${{ secrets.SHIPDROP_S3_ACCESS_KEY_ID }}');
-  lines.push('          aws-secret-access-key: ${{ secrets.SHIPDROP_S3_SECRET_ACCESS_KEY }}');
-  lines.push('          aws-region: ${{ secrets.SHIPDROP_S3_REGION }}');
+  const checksumEnv = [
+    'AWS_ACCESS_KEY_ID: ${{ secrets.SHIPDROP_S3_ACCESS_KEY_ID }}',
+    'AWS_SECRET_ACCESS_KEY: ${{ secrets.SHIPDROP_S3_SECRET_ACCESS_KEY }}',
+    'AWS_DEFAULT_REGION: ${{ secrets.SHIPDROP_S3_REGION }}',
+    'AWS_REQUEST_CHECKSUM_CALCULATION: when_required',
+    'AWS_RESPONSE_CHECKSUM_VALIDATION: when_required',
+    'SHIPDROP_S3_ENDPOINT: ${{ secrets.SHIPDROP_S3_ENDPOINT }}',
+    'SHIPDROP_S3_BUCKET: ${{ secrets.SHIPDROP_S3_BUCKET }}',
+  ];
+  const endpointPreamble = [
+    '          ENDPOINT_ARGS=()',
+    '          if [ -n "${SHIPDROP_S3_ENDPOINT:-}" ]; then ENDPOINT_ARGS=(--endpoint-url "$SHIPDROP_S3_ENDPOINT"); fi',
+    '          if [ -z "${AWS_DEFAULT_REGION:-}" ] || [ "${AWS_DEFAULT_REGION:-}" = "auto" ]; then export AWS_DEFAULT_REGION=auto; fi',
+  ];
   lines.push('      - name: Deploy version and live site');
   lines.push("        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'");
   lines.push('        env:');
-  lines.push('          SHIPDROP_S3_ENDPOINT: ${{ secrets.SHIPDROP_S3_ENDPOINT }}');
-  lines.push('          SHIPDROP_S3_BUCKET: ${{ secrets.SHIPDROP_S3_BUCKET }}');
+  for (const envLine of checksumEnv) lines.push(`          ${envLine}`);
   lines.push('        run: |');
-  lines.push(`          aws s3 sync ${yamlQuote(outputDir)} "s3://$SHIPDROP_S3_BUCKET/sites/${slug}/versions/v-\${{ github.run_number }}-\${{ github.sha }}/" --endpoint-url "$SHIPDROP_S3_ENDPOINT"`);
-  lines.push(`          aws s3 sync ${yamlQuote(outputDir)} "s3://$SHIPDROP_S3_BUCKET/sites/${slug}/" --delete --exclude "versions/*" --exclude "previews/*" --exclude "_shipdrop.json" --endpoint-url "$SHIPDROP_S3_ENDPOINT"`);
+  for (const preLine of endpointPreamble) lines.push(preLine);
+  lines.push(`          aws s3 sync ${yamlQuote(outputDir)} "s3://$SHIPDROP_S3_BUCKET/sites/${slug}/versions/v-\${{ github.run_number }}-\${{ github.sha }}/" "\${ENDPOINT_ARGS[@]}"`);
+  lines.push(`          aws s3 sync ${yamlQuote(outputDir)} "s3://$SHIPDROP_S3_BUCKET/sites/${slug}/" --delete --exclude "versions/*" --exclude "previews/*" --exclude "_shipdrop.json" "\${ENDPOINT_ARGS[@]}"`);
   if (enablePreviews) {
     lines.push('      - name: Deploy preview');
     lines.push("        if: github.event_name == 'pull_request'");
     lines.push('        env:');
-    lines.push('          SHIPDROP_S3_ENDPOINT: ${{ secrets.SHIPDROP_S3_ENDPOINT }}');
-    lines.push('          SHIPDROP_S3_BUCKET: ${{ secrets.SHIPDROP_S3_BUCKET }}');
+    for (const envLine of checksumEnv) lines.push(`          ${envLine}`);
     lines.push('        run: |');
-    lines.push(`          aws s3 sync ${yamlQuote(outputDir)} "s3://$SHIPDROP_S3_BUCKET/sites/${slug}/previews/pr-\${{ github.event.pull_request.number }}/" --endpoint-url "$SHIPDROP_S3_ENDPOINT"`);
+    for (const preLine of endpointPreamble) lines.push(preLine);
+    lines.push(`          aws s3 sync ${yamlQuote(outputDir)} "s3://$SHIPDROP_S3_BUCKET/sites/${slug}/previews/pr-\${{ github.event.pull_request.number }}/" "\${ENDPOINT_ARGS[@]}"`);
     lines.push('      - name: Comment preview URL on pull request');
     lines.push("        if: github.event_name == 'pull_request'");
-    lines.push('        uses: actions/github-script@v7');
+    lines.push('        uses: actions/github-script@v9');
     lines.push('        with:');
     lines.push('          script: |');
     lines.push(`            const url = \`${shipdropUrl}/sites/${slug}/previews/pr-\${{ github.event.pull_request.number }}/\`;`);
