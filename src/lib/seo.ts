@@ -132,6 +132,9 @@ export function injectSeoMetadata(html: string, origin: string): string {
   ];
   for (const pattern of managedPatterns) cleaned = cleaned.replace(pattern, '');
 
+  if (/<\/title>/i.test(cleaned)) {
+    return cleaned.replace(/<\/title>/i, `</title>\n${seoBlock}`);
+  }
   if (/<\/head>/i.test(cleaned)) {
     return cleaned.replace(/<\/head>/i, `${seoBlock}\n</head>`);
   }
