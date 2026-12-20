@@ -1,0 +1,19 @@
+WEBVTT
+
+00:00.000 --> 00:03.500
+ShipDrop: drop static sites onto your own S3 or R2 bucket with zero server state and browser-held credentials.
+
+00:03.500 --> 00:08.500
+Zero-lock-in static hosting on Cloudflare R2 or AWS S3. Drag and drop HTML, folders, or zip archives and organize them with folders.
+
+00:08.500 --> 00:14.000
+One-click GitHub import with framework detection, encrypted S3 secret syncing, and R2-compatible GitHub Actions workflows.
+
+00:14.000 --> 00:19.000
+Sequential versioning, instant rollbacks, and pull request previews for every deploy.
+
+00:19.000 --> 00:24.000
+One unified environment variable store shared across GitHub Actions builds and every live or versioned drop.
+
+00:24.000 --> 00:28.000
+Try ShipDrop live at shipdrop-delta.vercel.app or self-host from github.com/mallicka/shipdrop.

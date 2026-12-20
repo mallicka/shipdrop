@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ShipDrop — Static Site Hosting on Your Own S3 or R2 Bucket</title>
+    <meta
+      name="description"
+      content="Publish static sites straight to your own Cloudflare R2, AWS S3, or MinIO bucket. Zero server state, browser-held credentials, versioned drops, PR previews, unified env vars, and GitHub Actions CI/CD."
+    />
+    <link rel="canonical" href="https://mallicka.github.io/shipdrop/" />
+    <meta name="theme-color" content="#070c16" />
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="ShipDrop" />
+    <meta property="og:title" content="ShipDrop — Static Site Hosting on Your Own S3 or R2 Bucket" />
+    <meta
+      property="og:description"
+      content="Drop HTML, folders, or GitHub repos onto Cloudflare R2 or AWS S3 with versioned snapshots, PR previews, and unified environment variables."
+    />
+    <meta property="og:url" content="https://mallicka.github.io/shipdrop/" />
+    <meta property="og:image" content="https://mallicka.github.io/shipdrop/media/poster.jpg" />
+    <meta property="og:image:width" content="1920" />
+    <meta property="og:image:height" content="1080" />
+    <meta property="og:image:alt" content="ShipDrop — Drop static sites onto your own S3 or R2 bucket" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="ShipDrop — Static Site Hosting on Your Own S3 or R2 Bucket" />
+    <meta
+      name="twitter:description"
+      content="Drop static sites onto your own Cloudflare R2 or AWS S3 bucket. Browser-held credentials, versioned rollbacks, and GitHub Actions CI/CD."
+    />
+    <meta name="twitter:image" content="https://mallicka.github.io/shipdrop/media/poster.jpg" />
+    <link rel="stylesheet" href="styles.css" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "ShipDrop",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Web",
+        "url": "https://shipdrop-delta.vercel.app",
+        "codeRepository": "https://github.com/mallicka/shipdrop",
+        "description": "Zero-state static site publisher for Cloudflare R2, AWS S3, and MinIO with GitHub Actions CI/CD, sequential versioning, PR previews, and unified runtime env vars.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="wrap header-inner">
+        <a class="brand" href="#top" aria-label="ShipDrop home">
+          <img src="favicon.svg" alt="" width="30" height="30" />
+          <span class="wordmark">Ship<em>Drop</em></span>
+        </a>
+        <nav class="nav" aria-label="Primary">
+          <a href="#demo">Demo</a>
+          <a href="#github" class="hide-sm">GitHub CI/CD</a>
+          <a href="#versions" class="hide-sm">Versions</a>
+          <a href="#env-vars" class="hide-sm">Env Vars</a>
+          <a href="#self-host">Self-Host</a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="top">
+      <section class="hero">
+        <div class="wrap">
+          <div class="hero-grid">
+            <h1>Publish static sites straight to your own S3 or R2 bucket.</h1>
+            <p>
+              ShipDrop gives you drag-and-drop deploys, GitHub Actions CI/CD, immutable version rollbacks,
+              and unified environment variables — while keeping every file and credential in your own storage.
+            </p>
+            <div class="hero-actions">
+              <a class="btn btn-primary" href="https://shipdrop-delta.vercel.app" target="_blank" rel="noopener noreferrer">
+                Launch ShipDrop Live
+              </a>
+              <a class="btn btn-secondary" href="https://github.com/mallicka/shipdrop" target="_blank" rel="noopener noreferrer">
+                View on GitHub
+              </a>
+            </div>
+            <p class="mirror-note">
+              Also running on Cloudflare Workers at
+              <a href="https://shipdrop.amallick.workers.dev" target="_blank" rel="noopener noreferrer">shipdrop.amallick.workers.dev</a>.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section id="demo" class="video-section" aria-label="Product demo video">
+        <div class="wrap">
+          <div class="media-frame">
+            <video
+              controls
+              playsinline
+              preload="metadata"
+              poster="media/poster.jpg"
+              width="1920"
+              height="1080"
+            >
+              <source src="media/launch.mp4" type="video/mp4" />
+              <track
+                kind="captions"
+                src="media/captions.vtt"
+                srclang="en"
+                label="English"
+                default
+              />
+            </video>
+          </div>
+        </div>
+      </section>
+
+      <section class="feature-section">
+        <div class="wrap split">
+          <div class="split-copy">
+            <h2>Drag, drop, and organize across any S3-compatible bucket.</h2>
+            <p>
+              Drop a single HTML file, a build folder, or a <code>.zip</code> archive. ShipDrop normalizes paths,
+              checks slug availability in O(1), and keeps your storage credentials strictly in browser IndexedDB.
+            </p>
+            <ul class="detail-list">
+              <li>Works with Cloudflare R2, AWS S3, and local MinIO</li>
+              <li>Color-coded folders and instant search across deployed sites</li>
+              <li>Zero server-side database — bucket manifests stay portable</li>
+            </ul>
+          </div>
+          <div class="split-media">
+            <div class="screen-frame">
+              <img
+                src="media/screen-hero.png"
+                alt="ShipDrop dashboard showing the Publish a Site dropzone, folder sidebar, and Import from GitHub"
+                width="1440"
+                height="900"
+                loading="lazy"
+              />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="github" class="feature-section">
+        <div class="wrap split reverse">
+          <div class="split-copy">
+            <h2>One-click GitHub import with encrypted S3 secret syncing.</h2>
+            <p>
+              Pick any public or private repository. ShipDrop detects Vite, Astro, Next.js, SvelteKit, and Bun,
+              encrypts your five <code>SHIPDROP_S3_*</code> credentials using pure-JS libsodium sealed boxes,
+              and commits an R2-compatible GitHub Actions workflow.
+            </p>
+            <ul class="detail-list">
+              <li>Automatic Node 24 workflow generation without AWS STS failures on R2</li>
+              <li>One-click GitHub editor fallback if a repo restricts workflow API writes</li>
+              <li>Pull request preview deployments with automatic PR comments</li>
+            </ul>
+          </div>
+          <div class="split-media">
+            <div class="screen-frame">
+              <img
+                src="media/screen-github.png"
+                alt="ShipDrop Import from GitHub panel with Vite auto-detection, slug availability check, and build commands"
+                width="1440"
+                height="900"
+                loading="lazy"
+              />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="versions" class="feature-section">
+        <div class="wrap split">
+          <div class="split-copy">
+            <h2>Immutable versions and one-click rollbacks.</h2>
+            <p>
+              Every upload and GitHub Actions run writes an immutable snapshot under <code>versions/vN/</code>
+              before promoting it live. Preview any older build or roll back in a single click.
+            </p>
+            <ul class="detail-list">
+              <li>Full history of file counts, bundle sizes, commit SHAs, and deploy source</li>
+              <li>Dedicated preview URLs for every version and open pull request</li>
+              <li>SPA fallback routing handled cleanly at the edge proxy</li>
+            </ul>
+          </div>
+          <div class="split-media">
+            <div class="screen-frame">
+              <img
+                src="media/screen-versions.png"
+                alt="ShipDrop Site Details modal on the Versions tab showing v1 through v4 snapshots and rollback controls"
+                width="1440"
+                height="900"
+                loading="lazy"
+              />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="env-vars" class="feature-section">
+        <div class="wrap split reverse">
+          <div class="split-copy">
+            <h2>One set of environment variables for both drops and GitHub builds.</h2>
+            <p>
+              Edit per-site environment variables once in Site Details. Versioned drops receive
+              <code>window.__SHIPDROP_ENV__</code> immediately at runtime with no re-upload, while GitHub-linked
+              sites can sync to Actions Variables and trigger a fresh build right from the save popup.
+            </p>
+            <ul class="detail-list">
+              <li>Bulk paste <code>.env</code> blocks with inline key validation and masked values</li>
+              <li>XSS-safe runtime injection across live sites, versions, and previews</li>
+              <li>Raw <code>_shipdrop.json</code> metadata strictly blocked with HTTP 404</li>
+            </ul>
+          </div>
+          <div class="split-media">
+            <div class="screen-frame">
+              <img
+                src="media/screen-env.png"
+                alt="ShipDrop Site Details Env Vars tab showing masked environment variables, bulk .env paste, and GitHub Actions sync"
+                width="1440"
+                height="900"
+                loading="lazy"
+              />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="self-host" class="feature-section">
+        <div class="wrap">
+          <div class="split-copy" style="max-width: 680px;">
+            <h2>Runs anywhere: Bun, Vercel, or Cloudflare Workers.</h2>
+            <p>
+              One portable Hono backend powers local development, Vercel serverless functions, and Cloudflare Workers
+              with no database to provision.
+            </p>
+          </div>
+          <div class="two-col">
+            <div class="panel">
+              <h3>Run locally with Bun</h3>
+              <p>Clone the repository and start the API and React client in one command.</p>
+              <pre><code>git clone https://github.com/mallicka/shipdrop.git
+cd shipdrop
+bun install
+bun run dev</code></pre>
+            </div>
+            <div class="panel">
+              <h3>Bucket layout</h3>
+              <p>Every site lives under a clean, inspectable prefix in your bucket.</p>
+              <pre><code>sites/&lt;slug&gt;/
+  index.html            # active live site
+  _shipdrop.json        # manifest, versions, env vars (404 on proxy)
+  versions/v1/          # immutable version snapshots
+  previews/pr-42/       # pull request previews</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="cta-band">
+        <div class="wrap">
+          <div class="cta-box">
+            <div>
+              <h2>Own your bucket. Ship in seconds.</h2>
+              <p>
+                Connect a Cloudflare R2 or AWS S3 bucket in your browser and deploy your first static site right now.
+              </p>
+            </div>
+            <div class="hero-actions" style="margin-top: 0;">
+              <a class="btn btn-primary" href="https://shipdrop-delta.vercel.app" target="_blank" rel="noopener noreferrer">
+                Launch ShipDrop Live
+              </a>
+              <a class="btn btn-secondary" href="https://github.com/mallicka/shipdrop" target="_blank" rel="noopener noreferrer">
+                GitHub Repo
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="wrap footer-inner">
+        <div>ShipDrop — Open-source static site publisher for S3 and R2.</div>
+        <div class="footer-links">
+          <a href="https://shipdrop-delta.vercel.app" target="_blank" rel="noopener noreferrer">Vercel App</a>
+          <a href="https://shipdrop.amallick.workers.dev" target="_blank" rel="noopener noreferrer">Cloudflare Workers</a>
+          <a href="https://github.com/mallicka/shipdrop" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
