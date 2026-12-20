@@ -398,3 +398,38 @@ describe('malformed ALLOWED_EMAILS', () => {
     expect(sent.some((m) => m.to === 'alice@example.com' || m.to === 'alerts@example.com')).toBe(true);
   });
 });
+
+describe('SHIPDROP_REQUIRE_AUTH=false disables auth in production', () => {
+  for (const flag of ['false', '0', 'off', ' FALSE ']) {
+    test(`flag ${JSON.stringify(flag)} turns auth off with NODE_ENV=production and VERCEL=1`, async () => {
+      const app = createApp();
+      const env = makeEnv({
+        NODE_ENV: 'production',
+        VERCEL: '1',
+        CF_PAGES: '1',
+        SHIPDROP_REQUIRE_AUTH: flag,
+        BETTER_AUTH_SECRET: undefined,
+      });
+      const status = await app.request('/api/auth/status', {}, env as never);
+      expect(status.status).toBe(200);
+      const body = (await status.json()) as { authRequired: boolean };
+      expect(body.authRequired).toBe(false);
+
+      const sites = await jsonPost(app, '/api/sites', { config: baseConfig }, env);
+      expect(sites.status).toBe(200);
+
+      const bad = await jsonPost(app, '/api/test-connection', {}, env);
+      expect(bad.status).toBe(400);
+    });
+  }
+
+  test('auth stays on in production when the flag is unset, and true re-enables it', async () => {
+    const app = createApp();
+    const prod = makeEnv({ NODE_ENV: 'production', VERCEL: '1', SHIPDROP_REQUIRE_AUTH: undefined });
+    const s1 = await app.request('/api/auth/status', {}, prod as never);
+    expect(((await s1.json()) as { authRequired: boolean }).authRequired).toBe(true);
+    const on = makeEnv({ SHIPDROP_REQUIRE_AUTH: 'true' });
+    const sites = await jsonPost(app, '/api/sites', { config: baseConfig }, on);
+    expect(sites.status).toBe(401);
+  });
+});

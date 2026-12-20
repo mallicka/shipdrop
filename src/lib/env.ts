@@ -68,7 +68,9 @@ export function getRuntimeEnv(c?: { env?: unknown }): RuntimeEnv {
 }
 
 export function isAuthRequired(env: RuntimeEnv): boolean {
-  if (env.SHIPDROP_REQUIRE_AUTH === 'false') return false;
+  const flag = env.SHIPDROP_REQUIRE_AUTH?.trim().toLowerCase();
+  // Explicit opt-out wins over NODE_ENV=production, VERCEL=1 and CF_PAGES=1.
+  if (flag === 'false' || flag === '0' || flag === 'off') return false;
   if (env.SHIPDROP_REQUIRE_AUTH === 'true') return true;
   if (
     env.NODE_ENV === 'production' ||

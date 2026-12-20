@@ -4,5 +4,5 @@ compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
 
 [vars]
-SHIPDROP_REQUIRE_AUTH = "true"
+SHIPDROP_REQUIRE_AUTH = "false"
 RESEND_FROM_EMAIL = "ShipDrop <shipdrop@cliniqx.ai>"

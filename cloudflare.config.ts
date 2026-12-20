@@ -9,7 +9,7 @@ export default defineConfig({
 		],
 		entrypoint: "src/worker.ts",
 		env: {
-			SHIPDROP_REQUIRE_AUTH: bindings.text("true"),
+			SHIPDROP_REQUIRE_AUTH: bindings.text("false"),
 			RESEND_FROM_EMAIL: bindings.text("ShipDrop <shipdrop@cliniqx.ai>"),
 		},
 	},
